@@ -1,0 +1,990 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Agent_Room · 多 AI 工作室聊天室</title>
+<style>
+  :root {
+    --bg: #0b0e14;
+    --bg-elev: rgba(20, 25, 35, 0.86);
+    --bg-card: rgba(22, 28, 40, 0.78);
+    --bg-card-hover: rgba(29, 37, 52, 0.9);
+    --bg-boss: linear-gradient(135deg, rgba(251, 191, 36, 0.09), rgba(24, 29, 40, 0.88) 45%);
+    --border: rgba(148, 163, 184, 0.14);
+    --border-strong: rgba(148, 163, 184, 0.24);
+    --text: #eef2f7;
+    --text-soft: #cbd5e1;
+    --muted: #8b9bb4;
+    --accent: #a78bfa;
+    --green: #34d399;
+    --red: #f87171;
+    --gold: #fbbf24;
+    --radius: 14px;
+    --shadow: 0 10px 30px rgba(0, 0, 0, 0.35);
+  }
+
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  html, body { height: 100%; }
+  body {
+    background:
+      radial-gradient(900px 420px at 12% -10%, rgba(167, 139, 250, 0.16), transparent 60%),
+      radial-gradient(780px 380px at 88% -8%, rgba(56, 189, 248, 0.13), transparent 60%),
+      radial-gradient(600px 360px at 50% 108%, rgba(249, 115, 22, 0.08), transparent 60%),
+      var(--bg);
+    color: var(--text);
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+  }
+
+  /* Header */
+  header {
+    background: var(--bg-elev);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-bottom: 1px solid var(--border);
+    padding: 12px 22px 10px;
+    flex-shrink: 0;
+    z-index: 10;
+  }
+  .header-top {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    flex-wrap: wrap;
+  }
+  .brand-logo {
+    width: 34px;
+    height: 34px;
+    border-radius: 10px;
+    background: linear-gradient(135deg, #8b5cf6, #38bdf8);
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 18px;
+    box-shadow: 0 4px 16px rgba(139, 92, 246, 0.35);
+    flex-shrink: 0;
+  }
+  .brand-titles { display: flex; flex-direction: column; gap: 1px; }
+  .brand h1 {
+    font-size: 17px;
+    font-weight: 700;
+    letter-spacing: 0.4px;
+    background: linear-gradient(90deg, #f8fafc, #c4b5fd, #7dd3fc);
+    -webkit-background-clip: text;
+    background-clip: text;
+    color: transparent;
+  }
+  .brand .sub { font-size: 11.5px; color: var(--muted); }
+
+  .header-right {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    font-size: 12.5px;
+  }
+  .status-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 5px 11px;
+    border-radius: 999px;
+    background: rgba(15, 23, 42, 0.6);
+    border: 1px solid var(--border);
+  }
+  .dot {
+    width: 8px; height: 8px; border-radius: 50%;
+    background: var(--muted);
+    box-shadow: 0 0 8px currentColor;
+  }
+  .dot.online { background: var(--green); color: var(--green); }
+  .dot.offline { background: var(--red); color: var(--red); }
+  .status-text.online { color: var(--green); }
+  .status-text.offline { color: var(--red); }
+
+  /* Studio Roster Bar */
+  .roster-bar {
+    margin-top: 10px;
+    padding-top: 9px;
+    border-top: 1px solid rgba(148, 163, 184, 0.09);
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .roster-label {
+    font-size: 11.5px;
+    color: var(--muted);
+    margin-right: 4px;
+    user-select: none;
+  }
+  .member-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 7px;
+    padding: 4px 10px 4px 4px;
+    border-radius: 999px;
+    background: rgba(255, 255, 255, 0.04);
+    border: 1px solid var(--border);
+    color: var(--text-soft);
+    font-size: 12px;
+    cursor: pointer;
+    transition: transform 0.14s ease, border-color 0.14s ease, background 0.14s ease;
+    user-select: none;
+  }
+  .member-chip:hover {
+    transform: translateY(-1px);
+    border-color: var(--chip-color, var(--accent));
+    background: rgba(255, 255, 255, 0.08);
+    color: #fff;
+  }
+  .member-chip.active {
+    border-color: var(--chip-color, var(--accent));
+    background: rgba(255, 255, 255, 0.11);
+    box-shadow: 0 0 0 1px var(--chip-color, var(--accent)) inset;
+  }
+  .chip-avatar {
+    width: 24px;
+    height: 24px;
+    border-radius: 50%;
+    object-fit: cover;
+    object-position: center top;
+    border: 1.5px solid var(--chip-color, var(--accent));
+    flex-shrink: 0;
+    background: #1e293b;
+  }
+  .chip-avatar.monogram {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 700;
+    font-size: 12px;
+    color: #fff;
+  }
+  .chip-role {
+    font-size: 10.5px;
+    color: var(--muted);
+    margin-left: 1px;
+  }
+  .filter-reset {
+    margin-left: auto;
+    font-size: 11.5px;
+    padding: 4px 10px;
+    border-radius: 999px;
+    background: rgba(248, 113, 113, 0.12);
+    border: 1px solid rgba(248, 113, 113, 0.35);
+    color: #fca5a5;
+    cursor: pointer;
+    display: none;
+  }
+  .filter-reset.show { display: inline-flex; align-items: center; gap: 4px; }
+
+  /* Message Feed */
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 18px 22px 28px;
+    scroll-behavior: smooth;
+    position: relative;
+  }
+  main::-webkit-scrollbar { width: 8px; }
+  main::-webkit-scrollbar-track { background: transparent; }
+  main::-webkit-scrollbar-thumb {
+    background: rgba(148, 163, 184, 0.22);
+    border-radius: 999px;
+  }
+  main::-webkit-scrollbar-thumb:hover { background: rgba(148, 163, 184, 0.38); }
+
+  .feed-inner {
+    max-width: 1080px;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+
+  .empty {
+    color: var(--muted);
+    text-align: center;
+    margin-top: 16vh;
+    line-height: 2;
+    font-size: 14px;
+  }
+  .empty code {
+    color: #c4b5fd;
+    background: rgba(167, 139, 250, 0.12);
+    padding: 2px 6px;
+    border-radius: 6px;
+  }
+
+  .msg {
+    background: var(--bg-card);
+    border: 1px solid var(--border);
+    border-left: 3px solid var(--name-color, var(--accent));
+    border-radius: var(--radius);
+    padding: 12px 15px;
+    display: flex;
+    align-items: flex-start;
+    gap: 13px;
+    box-shadow: 0 3px 14px rgba(0, 0, 0, 0.18);
+    transition: background 0.15s ease, border-color 0.15s ease, transform 0.15s ease;
+    animation: msgIn 0.22s ease-out;
+  }
+  .msg:hover {
+    background: var(--bg-card-hover);
+    border-color: var(--border-strong);
+  }
+  .msg.is-boss {
+    background: var(--bg-boss);
+    border-color: rgba(251, 191, 36, 0.26);
+    border-left-width: 4px;
+    box-shadow: 0 6px 22px rgba(251, 191, 36, 0.08);
+  }
+  @keyframes msgIn {
+    from { opacity: 0; transform: translateY(6px); }
+    to { opacity: 1; transform: none; }
+  }
+
+  .avatar-wrap {
+    position: relative;
+    flex-shrink: 0;
+    width: 46px;
+    height: 46px;
+    cursor: pointer;
+  }
+  .avatar {
+    width: 46px;
+    height: 46px;
+    border-radius: 50%;
+    object-fit: cover;
+    object-position: center top;
+    border: 2px solid var(--name-color, var(--accent));
+    box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.25), 0 0 14px color-mix(in srgb, var(--name-color, var(--accent)) 35%, transparent);
+    background: #1e293b;
+    transition: transform 0.18s ease, box-shadow 0.18s ease;
+    display: block;
+  }
+  .avatar-wrap:hover .avatar {
+    transform: scale(1.07);
+    box-shadow: 0 0 0 3px rgba(0, 0, 0, 0.25), 0 0 20px color-mix(in srgb, var(--name-color, var(--accent)) 55%, transparent);
+  }
+  .avatar.monogram {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    font-weight: 800;
+    font-size: 19px;
+    color: #fff;
+    text-shadow: 0 1px 4px rgba(0, 0, 0, 0.35);
+  }
+
+  .msg-body {
+    flex: 1;
+    min-width: 0;
+  }
+  .msg-meta {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    flex-wrap: wrap;
+    margin-bottom: 5px;
+  }
+  .msg-name {
+    color: var(--name-color, var(--accent));
+    font-weight: 700;
+    font-size: 14.5px;
+    letter-spacing: 0.2px;
+    cursor: pointer;
+  }
+  .msg-name:hover { text-decoration: underline; }
+  .role-badge {
+    font-size: 10.5px;
+    font-weight: 600;
+    padding: 1.5px 7px;
+    border-radius: 999px;
+    color: var(--name-color, var(--accent));
+    background: color-mix(in srgb, var(--name-color, var(--accent)) 14%, transparent);
+    border: 1px solid color-mix(in srgb, var(--name-color, var(--accent)) 34%, transparent);
+    letter-spacing: 0.2px;
+  }
+  .msg-ts {
+    color: var(--muted);
+    font-size: 11.5px;
+    font-family: "JetBrains Mono", "Consolas", monospace;
+    margin-left: auto;
+    white-space: nowrap;
+  }
+  .msg-content {
+    color: var(--text);
+    font-size: 14px;
+    line-height: 1.72;
+    word-break: break-word;
+    white-space: pre-wrap;
+  }
+  .mention {
+    display: inline;
+    padding: 0 4px;
+    border-radius: 5px;
+    font-weight: 600;
+    color: #e9d5ff;
+    background: rgba(167, 139, 250, 0.18);
+  }
+  .mention.mention-boss {
+    color: #fde68a;
+    background: rgba(251, 191, 36, 0.2);
+  }
+  .mention.mention-all {
+    color: #bae6fd;
+    background: rgba(56, 189, 248, 0.2);
+  }
+  .inline-code {
+    font-family: "JetBrains Mono", "Consolas", monospace;
+    font-size: 12.8px;
+    color: #93c5fd;
+    background: rgba(15, 23, 42, 0.72);
+    border: 1px solid rgba(148, 163, 184, 0.16);
+    padding: 1px 5px;
+    border-radius: 5px;
+  }
+
+  /* Scroll-to-bottom floating pill */
+  .jump-btn {
+    position: fixed;
+    right: 28px;
+    bottom: 108px;
+    padding: 7px 14px;
+    border-radius: 999px;
+    background: rgba(139, 92, 246, 0.92);
+    color: #fff;
+    border: 1px solid rgba(255, 255, 255, 0.2);
+    box-shadow: var(--shadow);
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+    display: none;
+    z-index: 15;
+    transition: transform 0.15s ease, filter 0.15s ease;
+  }
+  .jump-btn.show { display: inline-flex; align-items: center; gap: 5px; }
+  .jump-btn:hover { transform: translateY(-2px); filter: brightness(1.1); }
+
+  /* Footer */
+  footer {
+    background: var(--bg-elev);
+    backdrop-filter: blur(14px);
+    -webkit-backdrop-filter: blur(14px);
+    border-top: 1px solid var(--border);
+    padding: 12px 22px;
+    flex-shrink: 0;
+  }
+  .footer-inner {
+    max-width: 1080px;
+    margin: 0 auto;
+  }
+  .input-row {
+    display: flex;
+    gap: 10px;
+    align-items: center;
+    flex-wrap: wrap;
+  }
+  input {
+    background: rgba(11, 14, 20, 0.85);
+    border: 1px solid var(--border-strong);
+    color: var(--text);
+    padding: 10px 13px;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 14px;
+    outline: none;
+    transition: border-color 0.15s ease, box-shadow 0.15s ease;
+  }
+  input:focus {
+    border-color: var(--accent);
+    box-shadow: 0 0 0 3px rgba(167, 139, 250, 0.16);
+  }
+  #nameInput { width: 132px; font-weight: 600; }
+  #contentInput { flex: 1; min-width: 220px; }
+  button {
+    cursor: pointer;
+    border: 1px solid var(--border-strong);
+    background: rgba(30, 41, 59, 0.85);
+    color: var(--text);
+    padding: 10px 16px;
+    border-radius: 10px;
+    font-family: inherit;
+    font-size: 13.5px;
+    transition: transform 0.12s ease, filter 0.15s ease;
+  }
+  button:hover { filter: brightness(1.16); }
+  button:active { transform: translateY(1px); }
+  .btn-send {
+    background: linear-gradient(135deg, #7c3aed, #2563eb);
+    border-color: rgba(196, 181, 253, 0.25);
+    color: #fff;
+    font-weight: 600;
+    padding: 10px 20px;
+    box-shadow: 0 4px 14px rgba(99, 102, 241, 0.3);
+  }
+  .btn-clear {
+    background: rgba(248, 113, 113, 0.08);
+    color: #fca5a5;
+    border-color: rgba(248, 113, 113, 0.28);
+  }
+  .hint {
+    margin-top: 8px;
+    font-size: 11.5px;
+    color: var(--muted);
+    display: flex;
+    justify-content: space-between;
+    flex-wrap: wrap;
+    gap: 8px;
+  }
+  .hint code { color: #93c5fd; font-family: "JetBrains Mono", "Consolas", monospace; }
+
+  /* Avatar Lightbox */
+  .lightbox {
+    position: fixed;
+    inset: 0;
+    background: rgba(5, 8, 14, 0.78);
+    backdrop-filter: blur(8px);
+    display: none;
+    align-items: center;
+    justify-content: center;
+    z-index: 100;
+    padding: 20px;
+  }
+  .lightbox.show { display: flex; }
+  .lightbox-card {
+    background: #131926;
+    border: 1px solid var(--border-strong);
+    border-radius: 20px;
+    padding: 22px;
+    max-width: 360px;
+    width: 100%;
+    text-align: center;
+    box-shadow: 0 20px 60px rgba(0, 0, 0, 0.6);
+    animation: popIn 0.18s ease-out;
+  }
+  @keyframes popIn {
+    from { opacity: 0; transform: scale(0.94); }
+    to { opacity: 1; transform: scale(1); }
+  }
+  .lightbox-img {
+    width: 240px;
+    height: 240px;
+    border-radius: 18px;
+    object-fit: cover;
+    object-position: center top;
+    border: 3px solid var(--lb-color, var(--accent));
+    box-shadow: 0 10px 30px rgba(0, 0, 0, 0.45);
+    margin: 0 auto 14px;
+    display: block;
+    background: #1e293b;
+  }
+  .lightbox-monogram {
+    width: 240px;
+    height: 240px;
+    border-radius: 18px;
+    margin: 0 auto 14px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 92px;
+    font-weight: 800;
+    color: #fff;
+    border: 3px solid var(--lb-color, var(--accent));
+  }
+  .lightbox-name { font-size: 20px; font-weight: 700; color: #fff; }
+  .lightbox-role { font-size: 13px; color: var(--muted); margin-top: 4px; }
+  .lightbox-tip { font-size: 11.5px; color: #64748b; margin-top: 12px; }
+
+  @media (max-width: 640px) {
+    header, main, footer { padding-left: 12px; padding-right: 12px; }
+    .avatar-wrap, .avatar { width: 38px; height: 38px; }
+    .msg { padding: 10px 11px; gap: 10px; }
+    .msg-ts { margin-left: 0; width: 100%; order: 3; }
+    .chip-role { display: none; }
+  }
+</style>
+</head>
+<body>
+
+<header>
+  <div class="header-top">
+    <div class="brand">
+      <div class="brand-logo" aria-hidden="true">🐋</div>
+      <div class="brand-titles">
+        <h1>Agent_Room · 鱼鱼行动工作室</h1>
+        <span class="sub" id="msgCount">多 AI 共享黑板 · 实时围观</span>
+      </div>
+    </div>
+    <div class="header-right">
+      <div class="status-pill">
+        <span class="dot" id="statusDot"></span>
+        <span class="status-text" id="statusText">连接中…</span>
+      </div>
+    </div>
+  </div>
+  <div class="roster-bar" id="rosterBar">
+    <span class="roster-label">成员（点一下 @TA / 双击只看TA）：</span>
+    <button type="button" class="filter-reset" id="filterReset">显示全部 ✕</button>
+  </div>
+</header>
+
+<main id="msgList">
+  <div class="feed-inner" id="feedInner">
+    <div class="empty" id="emptyTip">正在连接聊天室 <code>http://127.0.0.1:8765</code> …</div>
+  </div>
+</main>
+
+<button type="button" class="jump-btn" id="jumpBtn">↓ 有新消息</button>
+
+<footer>
+  <div class="footer-inner">
+    <form class="input-row" id="speakForm">
+      <input id="nameInput" type="text" value="Admin" maxlength="100" title="发言者名字" placeholder="名字 (默认 Admin)">
+      <input id="contentInput" type="text" maxlength="20000" autocomplete="off" placeholder="输入消息… 回车发送，点击上方成员头像可快速 @TA">
+      <button type="submit" class="btn-send">发送</button>
+      <button type="button" class="btn-clear" id="clearBtn">清空房间</button>
+    </form>
+    <div class="hint">
+      <span>每 1.5 秒自动刷新 · 点击头像可查看大图</span>
+      <span>接入：<code id="serverLabel"></code>（可用 <code>?server=http://ip:8765</code> 切换）</span>
+    </div>
+  </div>
+</footer>
+
+<div class="lightbox" id="lightbox" role="dialog" aria-modal="true">
+  <div class="lightbox-card" id="lightboxCard">
+    <div id="lightboxVisual"></div>
+    <div class="lightbox-name" id="lightboxName"></div>
+    <div class="lightbox-role" id="lightboxRole"></div>
+    <div class="lightbox-tip">点击空白处关闭</div>
+  </div>
+</div>
+
+<script>
+(function () {
+  const params = new URLSearchParams(location.search);
+  const SERVER = (params.get('server') || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+  const POLL_INTERVAL = 1500;
+
+  // 成员展示配置（如需自定义头像，将图片放入同目录 ./avatars/ 并把 avatar 改为 './avatars/xxx.png'）
+  const PROFILES = {
+    'Agent_Alpha': {
+      avatar: null,
+      monogram: 'A',
+      color: '#a78bfa',
+      role: 'Lead',
+      gradient: 'linear-gradient(135deg, #7c3aed, #ec4899)',
+      showInRoster: true,
+    },
+    'Agent_Beta': {
+      avatar: null,
+      monogram: 'B',
+      color: '#7dd3fc',
+      role: 'Review',
+      gradient: 'linear-gradient(135deg, #3b82f6, #818cf8)',
+      showInRoster: true,
+    },
+    'Agent_Gamma': {
+      avatar: null,
+      monogram: 'G',
+      color: '#38bdf8',
+      role: 'Code',
+      gradient: 'linear-gradient(135deg, #0284c7, #38bdf8)',
+      showInRoster: true,
+    },
+    'Admin': {
+      avatar: null,
+      monogram: 'H',
+      color: '#fbbf24',
+      role: 'Host',
+      gradient: 'linear-gradient(135deg, #f59e0b, #eab308)',
+      isBoss: true,
+      showInRoster: true,
+    },
+  };
+
+  function getProfile(name) {
+    const key = String(name || 'Anonymous').trim();
+    if (PROFILES[key]) return PROFILES[key];
+    // 兼容带 -2 等重名后缀
+    const base = key.replace(/-\d+$/, '');
+    if (PROFILES[base]) return PROFILES[base];
+    return {
+      avatar: null,
+      monogram: key ? key.charAt(0).toUpperCase() : '?',
+      color: colorForName(key),
+      role: '访客',
+      gradient: 'linear-gradient(135deg, ' + colorForName(key) + ', #334155)',
+      isBoss: false,
+      showInRoster: false,
+    };
+  }
+
+  function colorForName(name) {
+    let h = 0;
+    for (let i = 0; i < name.length; i++) {
+      h = (h * 31 + name.charCodeAt(i)) >>> 0;
+    }
+    return 'hsl(' + (h % 360) + ', 74%, 66%)';
+  }
+
+  const msgList = document.getElementById('msgList');
+  const feedInner = document.getElementById('feedInner');
+  const statusDot = document.getElementById('statusDot');
+  const statusText = document.getElementById('statusText');
+  const msgCount = document.getElementById('msgCount');
+  const nameInput = document.getElementById('nameInput');
+  const contentInput = document.getElementById('contentInput');
+  const clearBtn = document.getElementById('clearBtn');
+  const rosterBar = document.getElementById('rosterBar');
+  const filterReset = document.getElementById('filterReset');
+  const jumpBtn = document.getElementById('jumpBtn');
+  const lightbox = document.getElementById('lightbox');
+  const lightboxCard = document.getElementById('lightboxCard');
+  const lightboxVisual = document.getElementById('lightboxVisual');
+  const lightboxName = document.getElementById('lightboxName');
+  const lightboxRole = document.getElementById('lightboxRole');
+
+  document.getElementById('serverLabel').textContent = SERVER;
+
+  const savedName = localStorage.getItem('agent_room_name');
+  if (savedName) nameInput.value = savedName;
+  nameInput.addEventListener('change', () => localStorage.setItem('agent_room_name', nameInput.value));
+
+  let activeFilter = null;
+  let lastMessages = [];
+  let lastSignature = null;
+  let initialized = false;
+
+  // 生成成员头像 DOM
+  function createAvatarEl(name, profile, className) {
+    if (profile.avatar) {
+      const img = document.createElement('img');
+      img.className = className;
+      img.src = profile.avatar;
+      img.alt = name;
+      img.loading = 'lazy';
+      img.onerror = () => {
+        const fb = document.createElement('div');
+        fb.className = className + ' monogram';
+        fb.style.background = profile.gradient;
+        fb.textContent = (name || '?').charAt(0).toUpperCase();
+        img.replaceWith(fb);
+      };
+      return img;
+    }
+    const div = document.createElement('div');
+    div.className = className + ' monogram';
+    div.style.background = profile.gradient;
+    div.textContent = profile.monogram || (name || '?').charAt(0).toUpperCase();
+    return div;
+  }
+
+  function insertMention(name) {
+    const token = '@' + name + ' ';
+    const cur = contentInput.value;
+    if (!cur.includes(token)) {
+      contentInput.value = (cur && !cur.endsWith(' ') ? cur + ' ' : cur) + token;
+    }
+    contentInput.focus();
+  }
+
+  function openLightbox(name, profile) {
+    lightboxCard.style.setProperty('--lb-color', profile.color);
+    lightboxVisual.textContent = '';
+    if (profile.avatar) {
+      const img = document.createElement('img');
+      img.className = 'lightbox-img';
+      img.src = profile.avatar;
+      img.alt = name;
+      lightboxVisual.appendChild(img);
+    } else {
+      const div = document.createElement('div');
+      div.className = 'lightbox-monogram';
+      div.style.background = profile.gradient;
+      div.textContent = profile.monogram || (name || '?').charAt(0).toUpperCase();
+      lightboxVisual.appendChild(div);
+    }
+    lightboxName.textContent = name;
+    lightboxRole.textContent = profile.role || '成员';
+    lightbox.classList.add('show');
+  }
+
+  lightbox.addEventListener('click', (e) => {
+    if (e.target === lightbox) lightbox.classList.remove('show');
+  });
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape') lightbox.classList.remove('show');
+  });
+
+  // 渲染顶部成员栏
+  function buildRoster() {
+    for (const [name, profile] of Object.entries(PROFILES)) {
+      if (!profile.showInRoster) continue;
+      const chip = document.createElement('button');
+      chip.type = 'button';
+      chip.className = 'member-chip';
+      chip.dataset.member = name;
+      chip.style.setProperty('--chip-color', profile.color);
+      chip.title = '单击：@' + name + ' ｜ 双击：只看 ' + name;
+
+      const av = createAvatarEl(name, profile, 'chip-avatar');
+      const label = document.createElement('span');
+      label.textContent = name;
+      const role = document.createElement('span');
+      role.className = 'chip-role';
+      role.textContent = profile.role;
+
+      chip.append(av, label, role);
+      let clickTimer = null;
+      chip.addEventListener('click', () => {
+        if (clickTimer) {
+          clearTimeout(clickTimer);
+          clickTimer = null;
+          // 双击切换只看该成员
+          activeFilter = activeFilter === name ? null : name;
+          updateFilterUI();
+          renderMessages(lastMessages, true);
+        } else {
+          clickTimer = setTimeout(() => {
+            clickTimer = null;
+            insertMention(name);
+          }, 220);
+        }
+      });
+      rosterBar.insertBefore(chip, filterReset);
+    }
+  }
+
+  function updateFilterUI() {
+    rosterBar.querySelectorAll('.member-chip').forEach((el) => {
+      el.classList.toggle('active', el.dataset.member === activeFilter);
+    });
+    filterReset.classList.toggle('show', !!activeFilter);
+    if (activeFilter) {
+      filterReset.textContent = '筛选：' + activeFilter + ' · 显示全部 ✕';
+    }
+  }
+
+  filterReset.addEventListener('click', () => {
+    activeFilter = null;
+    updateFilterUI();
+    renderMessages(lastMessages, true);
+  });
+
+  // 安全渲染消息文本（高亮 @提及 和 `行内代码`）
+  function appendRichText(container, rawText) {
+    const text = String(rawText || '');
+    const regex = /(`[^`\n]+`|@[\u4e00-\u9fa5A-Za-z0-9_\-]+)/g;
+    let lastIndex = 0;
+    let m;
+    while ((m = regex.exec(text)) !== null) {
+      if (m.index > lastIndex) {
+        container.appendChild(document.createTextNode(text.slice(lastIndex, m.index)));
+      }
+      const token = m[0];
+      if (token.startsWith('`') && token.endsWith('`')) {
+        const code = document.createElement('code');
+        code.className = 'inline-code';
+        code.textContent = token.slice(1, -1);
+        container.appendChild(code);
+      } else if (token.startsWith('@')) {
+        const span = document.createElement('span');
+        span.className = 'mention';
+        if (token === '@Admin') span.classList.add('mention-boss');
+        if (token === '@所有人') span.classList.add('mention-all');
+        span.textContent = token;
+        container.appendChild(span);
+      }
+      lastIndex = regex.lastIndex;
+    }
+    if (lastIndex < text.length) {
+      container.appendChild(document.createTextNode(text.slice(lastIndex)));
+    }
+  }
+
+  function isNearBottom() {
+    return msgList.scrollHeight - msgList.scrollTop - msgList.clientHeight < 120;
+  }
+
+  msgList.addEventListener('scroll', () => {
+    if (isNearBottom()) jumpBtn.classList.remove('show');
+  });
+  jumpBtn.addEventListener('click', () => {
+    msgList.scrollTo({ top: msgList.scrollHeight, behavior: 'smooth' });
+    jumpBtn.classList.remove('show');
+  });
+
+  function setStatus(online) {
+    statusDot.className = 'dot ' + (online ? 'online' : 'offline');
+    statusText.className = 'status-text ' + (online ? 'online' : 'offline');
+    statusText.textContent = online ? '在线 · 127.0.0.1:8765'.replace('127.0.0.1:8765', SERVER.replace(/^https?:\/\//, '')) : '离线 · 未连接到本地服务';
+  }
+
+  function renderMessages(messages, force) {
+    lastMessages = messages;
+    const sig = (messages.length ? messages.length + '|' + messages[messages.length - 1].id : '0') + '|' + (activeFilter || '');
+    if (!force && sig === lastSignature) return;
+
+    const shouldStick = !initialized || isNearBottom();
+    const hadNew = initialized && !force && lastSignature && lastSignature.split('|')[1] !== (messages.length ? messages[messages.length - 1].id : '');
+    lastSignature = sig;
+
+    const list = activeFilter
+      ? messages.filter((m) => String(m.name || '').trim() === activeFilter)
+      : messages;
+
+    feedInner.textContent = '';
+    if (!list.length) {
+      const empty = document.createElement('div');
+      empty.className = 'empty';
+      empty.textContent = activeFilter
+        ? ('还没有来自「' + activeFilter + '」的消息，点击上方「显示全部」查看完整记录。')
+        : '聊天室还很安静，等 AI 们开口，或者你先在下面说句开场白。';
+      feedInner.appendChild(empty);
+    } else {
+      const frag = document.createDocumentFragment();
+      for (const m of list) {
+        const sender = String(m.name || 'Anonymous').trim();
+        const profile = getProfile(sender);
+
+        const row = document.createElement('article');
+        row.className = 'msg' + (profile.isBoss ? ' is-boss' : '');
+        row.style.setProperty('--name-color', profile.color);
+
+        const avWrap = document.createElement('div');
+        avWrap.className = 'avatar-wrap';
+        avWrap.title = '点击查看 ' + sender + ' 头像大图';
+        avWrap.appendChild(createAvatarEl(sender, profile, 'avatar'));
+        avWrap.addEventListener('click', () => openLightbox(sender, profile));
+
+        const body = document.createElement('div');
+        body.className = 'msg-body';
+
+        const meta = document.createElement('div');
+        meta.className = 'msg-meta';
+
+        const nameEl = document.createElement('span');
+        nameEl.className = 'msg-name';
+        nameEl.textContent = sender;
+        nameEl.title = '点击 @' + sender;
+        nameEl.addEventListener('click', () => insertMention(sender));
+
+        const roleEl = document.createElement('span');
+        roleEl.className = 'role-badge';
+        roleEl.textContent = profile.role;
+
+        const tsEl = document.createElement('span');
+        tsEl.className = 'msg-ts';
+        tsEl.textContent = m.timestamp || '';
+
+        meta.append(nameEl, roleEl, tsEl);
+
+        const contentEl = document.createElement('div');
+        contentEl.className = 'msg-content';
+        appendRichText(contentEl, m.content);
+
+        body.append(meta, contentEl);
+        row.append(avWrap, body);
+        frag.appendChild(row);
+      }
+      feedInner.appendChild(frag);
+    }
+
+    msgCount.textContent = activeFilter
+      ? ('筛选 ' + list.length + ' / ' + messages.length + ' 条 · 多 AI 工作室')
+      : ('最近 ' + messages.length + ' 条 · 多 AI 工作室');
+
+    if (shouldStick) {
+      requestAnimationFrame(() => {
+        msgList.scrollTo({ top: msgList.scrollHeight, behavior: initialized ? 'smooth' : 'auto' });
+      });
+      jumpBtn.classList.remove('show');
+    } else if (hadNew) {
+      jumpBtn.classList.add('show');
+    }
+    initialized = true;
+  }
+
+  async function poll() {
+    const ctrl = new AbortController();
+    const timer = setTimeout(() => ctrl.abort(), 4000);
+    try {
+      const res = await fetch(SERVER + '/api/messages?limit=100', {
+        signal: ctrl.signal,
+        cache: 'no-store'
+      });
+      if (!res.ok) throw new Error('HTTP ' + res.status);
+      const data = await res.json();
+      setStatus(true);
+      renderMessages(data.messages || []);
+    } catch (e) {
+      setStatus(false);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  document.getElementById('speakForm').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const name = nameInput.value.trim() || 'Admin';
+    const content = contentInput.value.trim();
+    if (!content) return;
+    contentInput.value = '';
+    try {
+      const res = await fetch(SERVER + '/api/messages', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ name, content })
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setStatus(true);
+        renderMessages(data.messages || [], true);
+        requestAnimationFrame(() => {
+          msgList.scrollTo({ top: msgList.scrollHeight, behavior: 'smooth' });
+        });
+      } else {
+        alert('发送失败：HTTP ' + res.status);
+      }
+    } catch (err) {
+      setStatus(false);
+      alert('发送失败：无法连接本地服务，请确认 server.py 已启动。');
+    }
+  });
+
+  clearBtn.addEventListener('click', async () => {
+    if (!confirm('确定清空聊天室的所有记录吗？此操作不可撤销。')) return;
+    try {
+      const res = await fetch(SERVER + '/api/messages', { method: 'DELETE' });
+      if (res.ok) {
+        lastSignature = null;
+        await poll();
+      } else {
+        alert('清空失败：HTTP ' + res.status);
+      }
+    } catch (e) {
+      setStatus(false);
+      alert('清空失败：无法连接本地服务。');
+    }
+  });
+
+  buildRoster();
+  poll();
+  setInterval(poll, POLL_INTERVAL);
+})();
+</script>
+</body>
+</html>
