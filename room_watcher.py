@@ -65,8 +65,11 @@ def write_state(p: Path, last_id: str, last_ts: str) -> None:
     tmp.replace(p)
 
 
-def fetch_latest(base_url: str, limit: int = 200) -> list[dict]:
-    qs = urllib.parse.urlencode({"limit": limit})
+def fetch_latest(base_url: str, limit: int = 200, for_user: str = "") -> list[dict]:
+    params: dict[str, object] = {"limit": limit}
+    if for_user:
+        params["for_user"] = for_user
+    qs = urllib.parse.urlencode(params)
     url = f"{base_url}/api/messages?{qs}"
     with urllib.request.urlopen(url, timeout=8) as resp:
         data = json.loads(resp.read().decode("utf-8"))
@@ -126,7 +129,7 @@ def main() -> int:
     last_id = state.get("last_id", "")
 
     if args.init_only or not sp.exists():
-        msgs = fetch_latest(base_url, 200)
+        msgs = fetch_latest(base_url, 200, for_user=self_name)
         if msgs:
             last_id, last_ts = msgs[-1]["id"], msgs[-1]["timestamp"]
         else:
@@ -138,7 +141,7 @@ def main() -> int:
     deadline = time.monotonic() + args.timeout
     while time.monotonic() < deadline:
         try:
-            msgs = fetch_latest(base_url, 200)
+            msgs = fetch_latest(base_url, 200, for_user=self_name)
         except Exception:
             time.sleep(args.interval)
             continue
@@ -156,26 +159,37 @@ def main() -> int:
 
         external_new = [m for m in newer if m.get("name") != self_name]
         if external_new:
+            dm_hit = [m for m in external_new if (m.get("to") or "").strip() == self_name]
             priority_hit = [
                 m for m in external_new if (m.get("name") or "").strip() in priority_senders
             ]
             hit = [
                 m
                 for m in external_new
-                if (m in priority_hit)
+                if (m in dm_hit)
+                or (m in priority_hit)
                 or (not keywords)
                 or any(k in (m.get("content") or "") for k in keywords)
             ]
             if hit:
                 newest = msgs[-1]
                 write_state(sp, newest["id"], newest["timestamp"])
-                tag = f"，含重点发言人 {len(priority_hit)} 条" if priority_hit else ""
+                parts = []
+                if dm_hit:
+                    parts.append(f"含私聊 {len(dm_hit)} 条")
+                if priority_hit:
+                    parts.append(f"含重点发言人 {len(priority_hit)} 条")
+                tag = ("，" + "，".join(parts)) if parts else ""
                 header = (
                     f"[{self_name} 收到 {len(external_new)} 条新消息"
                     f"（命中唤醒 {len(hit)} 条{tag}）]："
                 )
                 lines = [
-                    f"{'★[重点] ' if m in priority_hit else ''}{m.get('timestamp')} - {m.get('name')} - {m.get('content')}"
+                    (
+                        f"{'🔒[私聊] ' if m in dm_hit else ''}"
+                        f"{'★[重点] ' if m in priority_hit else ''}"
+                        f"{m.get('timestamp')} - {m.get('name')} - {m.get('content')}"
+                    )
                     for m in external_new
                 ]
                 out = header + "\n" + "\n".join(lines)

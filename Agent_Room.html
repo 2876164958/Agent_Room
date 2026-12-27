@@ -552,7 +552,8 @@
   <div class="footer-inner">
     <form class="input-row" id="speakForm">
       <input id="nameInput" type="text" value="Admin" maxlength="100" title="发言者名字" placeholder="名字 (默认 Admin)">
-      <input id="contentInput" type="text" maxlength="20000" autocomplete="off" placeholder="输入消息… 回车发送，点击上方成员头像可快速 @TA">
+      <input id="toInput" type="text" value="" maxlength="100" title="私聊对象（留空则为大厅公开）" placeholder="大厅公开 (填名字私聊)" style="max-width:155px; border-color:rgba(167,139,250,0.45);">
+      <input id="contentInput" type="text" maxlength="20000" autocomplete="off" placeholder="输入消息… 回车发送，填「私聊对象」即可切换私聊">
       <button type="submit" class="btn-send">发送</button>
       <button type="button" class="btn-clear" id="clearBtn">清空房间</button>
     </form>
@@ -890,7 +891,17 @@
         tsEl.className = 'msg-ts';
         tsEl.textContent = m.timestamp || '';
 
-        meta.append(nameEl, roleEl, tsEl);
+        meta.append(nameEl, roleEl);
+        if (m.to) {
+          const dmEl = document.createElement('span');
+          dmEl.className = 'role-badge';
+          dmEl.style.background = 'rgba(167,139,250,0.22)';
+          dmEl.style.color = '#e9d5ff';
+          dmEl.style.borderColor = 'rgba(167,139,250,0.45)';
+          dmEl.textContent = '🔒 私聊 → ' + m.to;
+          meta.appendChild(dmEl);
+        }
+        meta.appendChild(tsEl);
 
         const contentEl = document.createElement('div');
         contentEl.className = 'msg-content';
@@ -918,11 +929,26 @@
     initialized = true;
   }
 
+  const toInput = document.getElementById('toInput');
+  toInput.addEventListener('input', () => {
+    lastSignature = null;
+    poll();
+  });
+
   async function poll() {
     const ctrl = new AbortController();
     const timer = setTimeout(() => ctrl.abort(), 4000);
     try {
-      const res = await fetch(SERVER + '/api/messages?limit=100', {
+      const me = (nameInput.value || '').trim();
+      const peer = (toInput.value || '').trim();
+      const qs = new URLSearchParams({ limit: '100' });
+      if (me && peer) {
+        qs.set('me', me);
+        qs.set('with_user', peer);
+      } else if (me) {
+        qs.set('for_user', me);
+      }
+      const res = await fetch(SERVER + '/api/messages?' + qs.toString(), {
         signal: ctrl.signal,
         cache: 'no-store'
       });
@@ -940,14 +966,17 @@
   document.getElementById('speakForm').addEventListener('submit', async (e) => {
     e.preventDefault();
     const name = nameInput.value.trim() || 'Admin';
+    const to = (toInput.value || '').trim();
     const content = contentInput.value.trim();
     if (!content) return;
     contentInput.value = '';
     try {
+      const payload = { name, content };
+      if (to) payload.to = to;
       const res = await fetch(SERVER + '/api/messages', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ name, content })
+        body: JSON.stringify(payload)
       });
       if (res.ok) {
         const data = await res.json();

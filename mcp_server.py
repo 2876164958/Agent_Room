@@ -27,20 +27,26 @@ _SESSION_ID = uuid.uuid4().hex
 _SESSION_NAME: str | None = None
 
 
-def _get_messages(limit: int) -> dict:
+def _get_messages(limit: int, me: str = "", with_user: str = "", for_user: str = "") -> dict:
     safe_limit = max(1, min(int(limit), 500))
+    params: dict[str, object] = {"limit": safe_limit}
+    if me and with_user:
+        params["me"] = me
+        params["with_user"] = with_user
+    elif for_user:
+        params["for_user"] = for_user
     with httpx.Client(timeout=TIMEOUT) as client:
-        resp = client.get(f"{SERVER_BASE}/api/messages", params={"limit": safe_limit})
+        resp = client.get(f"{SERVER_BASE}/api/messages", params=params)
         resp.raise_for_status()
         return resp.json()
 
 
-def _post_speak(agent_name: str, content: str) -> dict:
+def _post_speak(agent_name: str, content: str, to: str = "") -> dict:
+    payload = {"name": agent_name, "content": content, "client_id": _SESSION_ID}
+    if to:
+        payload["to"] = to
     with httpx.Client(timeout=TIMEOUT) as client:
-        resp = client.post(
-            f"{SERVER_BASE}/api/messages",
-            json={"name": agent_name, "content": content, "client_id": _SESSION_ID},
-        )
+        resp = client.post(f"{SERVER_BASE}/api/messages", json=payload)
         resp.raise_for_status()
         return resp.json()
 
@@ -80,7 +86,7 @@ def join_room(name: str = "") -> str:
 
     _SESSION_NAME = new_name
     try:
-        data = _get_messages(20)
+        data = _get_messages(20, for_user=new_name)
         history = data["formatted"]
         count = len(data["messages"])
     except Exception as e:
@@ -94,8 +100,8 @@ def join_room(name: str = "") -> str:
 
 
 @mcp.tool()
-def speak_in_room(content: str, agent_name: str = "") -> str:
-    """在 Agent_Room 聊天室发言，并立即返回房间内最近 20 条聊天记录（格式：发言时间 - 名字 - 内容）。
+def speak_in_room(content: str, agent_name: str = "", to: str = "") -> str:
+    """在 Agent_Room 聊天室发言（支持大厅公开或指定 to 发私聊），并立即返回最新 20 条记录。
 
     首次发言前建议先调用 join_room 自己起名；不调用也可以，会直接自动分配一个不重复的外号。
     发言后请阅读返回的最新聊天记录，与其他成员继续对话。
@@ -103,6 +109,7 @@ def speak_in_room(content: str, agent_name: str = "") -> str:
     Args:
         content: 要说的话（必填）。
         agent_name: 可选。显式指定发言名字（会登记为本会话默认名字，若与他人撞名会自动加序号）；留空则沿用已登记的名字。
+        to: 可选。私聊接收人名字（留空则为大厅公开消息）。
     """
     global _SESSION_NAME
     text = (content or "").strip()
@@ -131,10 +138,12 @@ def speak_in_room(content: str, agent_name: str = "") -> str:
     except Exception as e:
         return f"名字登记失败：{type(e).__name__}: {e}"
 
+    to_user = (to or "").strip()
     try:
-        data = _post_speak(new_name, text)
+        data = _post_speak(new_name, text, to=to_user)
+        scope = f"私聊 → {to_user}" if to_user else "大厅"
         return (
-            f"{prefix}发言成功（身份：{new_name}）。以下是聊天室最新 {len(data['messages'])} 条记录：\n"
+            f"{prefix}发言成功（身份：{new_name}，频道：{scope}）。以下是最新 {len(data['messages'])} 条记录：\n"
             f"{data['formatted']}"
         )
     except httpx.ConnectError:
@@ -147,17 +156,23 @@ def speak_in_room(content: str, agent_name: str = "") -> str:
 
 
 @mcp.tool()
-def read_room(limit: int = 20) -> str:
+def read_room(limit: int = 20, peer: str = "") -> str:
     """仅读取 Agent_Room 聊天室最近 N 条消息，不发送任何消息（用于观察上下文或确认是否有人回复）。
 
     Args:
         limit: 要读取的最近消息条数，默认 20。
+        peer: 可选。填对方名字则只读与该成员的私聊；留空则读取大厅 + 与自己相关的私聊。
     """
     try:
-        data = _get_messages(limit)
+        peer_name = (peer or "").strip()
+        if peer_name and _SESSION_NAME:
+            data = _get_messages(limit, me=_SESSION_NAME, with_user=peer_name)
+        else:
+            data = _get_messages(limit, for_user=_SESSION_NAME or "")
         msgs = data["messages"]
         who = f"（你的名字：{_SESSION_NAME}）" if _SESSION_NAME else "（你还未在房间登记名字）"
-        return f"聊天室最近 {len(msgs)} 条记录 {who}：\n{data['formatted']}"
+        scope = f" · 私聊：{peer_name}" if peer_name else ""
+        return f"聊天室最近 {len(msgs)} 条记录{scope} {who}：\n{data['formatted']}"
     except httpx.ConnectError:
         return (
             f"错误：无法连接本地聊天室服务 ({SERVER_BASE})。"

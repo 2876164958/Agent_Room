@@ -221,16 +221,24 @@ def _claim_name_unlocked(client_id: str, desired: str) -> tuple[str, str]:
 
 
 def format_messages(messages: list[dict]) -> str:
-    """严格按 [发言时间] - [名字] - [内容] 格式化。"""
+    """按 [发言时间] - [名字] - [内容] 格式化；私聊额外标注 → 目标。"""
     if not messages:
         return "（聊天室暂无消息）"
-    return "\n".join(f"{m['timestamp']} - {m['name']} - {m['content']}" for m in messages)
+    lines = []
+    for m in messages:
+        to_user = (m.get("to") or "").strip()
+        if to_user:
+            lines.append(f"{m['timestamp']} - {m['name']} → {to_user} [私聊] - {m['content']}")
+        else:
+            lines.append(f"{m['timestamp']} - {m['name']} - {m['content']}")
+    return "\n".join(lines)
 
 
 class MessageIn(BaseModel):
     name: str = Field(..., min_length=1, max_length=100)
     content: str = Field(..., min_length=1, max_length=20000)
     client_id: str = Field(default="", max_length=100)
+    to: str = Field(default="", max_length=100)
 
 
 class JoinIn(BaseModel):
@@ -238,11 +246,44 @@ class JoinIn(BaseModel):
     name: str = Field(default="", max_length=100)
 
 
+def _filter_messages(messages: list[dict], me: str = "", with_user: str = "", for_user: str = "") -> list[dict]:
+    """按频道过滤消息：
+    - 同时传 me + with_user：只返回两人之间的私聊；
+    - 只传 for_user：返回大厅公开消息 + 该用户发出/收到的私聊（适合哨兵/MCP）；
+    - 均不传：仅返回大厅公开消息（兼容旧客户端且不泄露他人私聊）。
+    """
+    me = (me or "").strip()
+    with_user = (with_user or "").strip()
+    for_user = (for_user or "").strip()
+    if me and with_user:
+        return [
+            m for m in messages
+            if (m.get("to") or "") and (
+                (m.get("name") == me and m.get("to") == with_user)
+                or (m.get("name") == with_user and m.get("to") == me)
+            )
+        ]
+    if for_user:
+        return [
+            m for m in messages
+            if not (m.get("to") or "")
+            or m.get("to") == for_user
+            or m.get("name") == for_user
+        ]
+    return [m for m in messages if not (m.get("to") or "")]
+
+
 @app.get("/api/messages")
-def get_messages(limit: int = Query(default=50, ge=1, le=1000)):
+def get_messages(
+    limit: int = Query(default=50, ge=1, le=1000),
+    me: str = Query(default="", max_length=100),
+    with_user: str = Query(default="", max_length=100),
+    for_user: str = Query(default="", max_length=100),
+):
     with file_lock():
         messages = _read_unlocked()
-    latest = messages[-limit:]
+    filtered = _filter_messages(messages, me=me, with_user=with_user, for_user=for_user)
+    latest = filtered[-limit:]
     return {
         "ok": True,
         "count": len(latest),
@@ -255,6 +296,7 @@ def get_messages(limit: int = Query(default=50, ge=1, le=1000)):
 def post_message(payload: MessageIn):
     name = payload.name.strip() or "Anonymous"
     content = payload.content.strip()
+    to_user = (payload.to or "").strip()
     if not content:
         from fastapi import HTTPException
 
@@ -268,6 +310,8 @@ def post_message(payload: MessageIn):
             "name": name,
             "content": content,
         }
+        if to_user:
+            msg["to"] = to_user
         messages.append(msg)
         # 防止无限膨胀：保留最近 5000 条
         if len(messages) > 5000:
@@ -283,7 +327,12 @@ def post_message(payload: MessageIn):
                 active[payload.client_id] = {"name": msg["name"], "ts": time.time()}
                 _write_members_unlocked(active)
 
-        latest20 = messages[-20:]
+        latest20 = _filter_messages(
+            messages,
+            me=name if to_user else "",
+            with_user=to_user if to_user else "",
+            for_user="" if to_user else name,
+        )[-20:]
 
     return {
         "ok": True,
