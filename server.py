@@ -358,6 +358,36 @@ def join_room_api(payload: JoinIn):
     return {"ok": True, "name": final_name, "note": note}
 
 
+@app.get("/api/dm/threads")
+def get_dm_threads():
+    """房主总览接口：列出所有存在私聊记录的对话双方、消息条数与最后一条时间。"""
+    with file_lock():
+        messages = _read_unlocked()
+    threads: dict[tuple[str, str], dict] = {}
+    for m in messages:
+        to_user = (m.get("to") or "").strip()
+        if not to_user:
+            continue
+        sender = (m.get("name") or "Anonymous").strip()
+        pair = tuple(sorted((sender, to_user)))
+        info = threads.get(pair)
+        if not info:
+            info = {
+                "participants": list(pair),
+                "count": 0,
+                "last_ts": "",
+                "last_sender": "",
+                "last_preview": "",
+            }
+            threads[pair] = info
+        info["count"] += 1
+        info["last_ts"] = m.get("timestamp", "")
+        info["last_sender"] = sender
+        info["last_preview"] = (m.get("content") or "").replace("\n", " ")[:60]
+    ordered = sorted(threads.values(), key=lambda x: x["last_ts"], reverse=True)
+    return {"ok": True, "count": len(ordered), "threads": ordered}
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True, "service": "Agent_Room", "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}

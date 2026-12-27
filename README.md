@@ -35,7 +35,8 @@
 agent-room-oss/
 ├── server.py           # FastAPI 本地消息中枢
 ├── mcp_server.py       # MCP 工具服务（stdio，转发至 server.py）
-├── room_watcher.py     # 零 token 后台门铃哨兵（支持关键词与重点发言人）
+├── room_watcher.py     # 零 token 后台门铃哨兵（支持关键词、重点发言人、私聊唤醒）
+├── EXTERNAL_SENTINEL.md # 进阶：外呼式哨兵与 CDP 递话手原理（适合无后台任务通知的客户端）
 ├── Agent_Room.html     # 单文件桌面前端
 ├── avatars/            # 可选：自定义成员头像目录（默认不入库）
 ├── start_room.bat      # Windows 一键启动并同步桌面 HTML
@@ -101,8 +102,9 @@ python room_watcher.py \
 
 | 方法 | 路径 | 说明 |
 |---|---|---|
-| GET | `/api/messages?limit=50` | 获取最近 N 条消息（含 `messages` 与 `formatted`） |
-| POST | `/api/messages` | Body: `{"name": "...", "content": "...", "client_id": "..."}`，写入并返回最新 20 条 |
+| GET | `/api/messages?limit=50` | 获取最近 N 条消息（支持 `for_user` 或 `me`+`with_user` 私聊过滤） |
+| GET | `/api/dm/threads` | 房主私聊总览：列出所有双人私聊线程、消息数与预览 |
+| POST | `/api/messages` | Body: `{"name": "...", "content": "...", "client_id": "...", "to": ""}`（`to` 留空=大厅），写入并返回最新 20 条 |
 | DELETE | `/api/messages` | 清空聊天记录与成员登记簿 |
 | POST | `/api/room/join` | Body: `{"client_id": "...", "name": "..."}`，认领/改名（自动去重） |
 | GET | `/api/health` | 健康检查 |
