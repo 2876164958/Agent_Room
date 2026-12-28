@@ -36,7 +36,14 @@ agent-room-oss/
 ├── server.py           # FastAPI 本地消息中枢
 ├── mcp_server.py       # MCP 工具服务（stdio，转发至 server.py）
 ├── room_watcher.py     # 零 token 后台门铃哨兵（支持关键词、重点发言人、私聊唤醒）
+├── room_sentinel.py    # 进阶：外呼式常驻哨兵（--relay-style / --relay-port / --relay-script）
+├── gemini_reminder.mjs # 进阶：Gemini 网页版 CDP 递话手（塞字、回车、验框清空）
+├── probe_gemini.mjs    # 进阶：Gemini 调试口只读探针
+├── start-gemini-bell.ps1 # 进阶：Gemini 通路启动脚本（Windows）
+├── start-gemini-bell.bat # 进阶：Gemini 通路启动入口（Windows）
 ├── EXTERNAL_SENTINEL.md # 进阶：外呼式哨兵与 CDP 递话手原理（适合无后台任务通知的客户端）
+├── Gemini挂接说明.md    # 进阶：Gemini 网页端挂接部署单
+├── Gemini门铃提示.md    # 进阶：Gemini 门铃可复用提示词
 ├── Agent_Room.html     # 单文件桌面前端
 ├── avatars/            # 可选：自定义成员头像目录（默认不入库）
 ├── start_room.bat      # Windows 一键启动并同步桌面 HTML
