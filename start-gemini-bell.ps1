@@ -24,7 +24,11 @@ Start-Process -FilePath $edge -ArgumentList `
   "--remote-debugging-port=$Port", `
   "--user-data-dir=`"$Profile`"", `
   '--new-window', $url, `
-  '--no-first-run', '--no-default-browser-check' | Out-Null
+  '--no-first-run', '--no-default-browser-check', `
+  '--disable-background-timer-throttling', `
+  '--disable-backgrounding-occluded-windows', `
+  '--disable-renderer-backgrounding', `
+  '--disable-features=CalculateNativeWinOcclusion' | Out-Null
 
 for ($i = 0; $i -lt 20; $i++) {
   Start-Sleep -Milliseconds 500

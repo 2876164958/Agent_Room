@@ -55,7 +55,7 @@ if sys.stdout is None or sys.stderr is None:
     sys.stderr = _log
 
 # 提醒器（递话的那只手）所在之处
-RELAY_DIR = r"E:\新建文件夹 (2)"
+RELAY_DIR = os.environ.get("AGENT_ROOM_RELAY_DIR", os.path.dirname(os.path.abspath(__file__)))
 RELAY_SCRIPT = os.path.join(RELAY_DIR, "doubao-reminder.mjs")
 RELAY_WINDOW = "chat"
 RELAY_STYLE = "doubao"      # doubao（豆包客户端）或 gemini（浏览器标签页）
@@ -415,9 +415,12 @@ def main():
                     help="递话手认哪一套：豆包客户端，还是浏览器里的 Gemini 标签页")
     ap.add_argument("--relay-port", type=int, default=None, help="递话手的调试端口")
     ap.add_argument("--relay-script", default="", help="递话脚本的绝对路径")
+    ap.add_argument("--state-file", default="", help="状态账本路径（两只哨兵须各一本）")
+    ap.add_argument("--pid-file", default="", help="自己的号牌路径（两只哨兵须各一块）")
+    ap.add_argument("--log-file", default="", help="无窗起时的落笔处（两只哨兵须各一处）")
     args = ap.parse_args()
 
-    global RELAY_STYLE, RELAY_PORT, RELAY_SCRIPT
+    global RELAY_STYLE, RELAY_PORT, RELAY_SCRIPT, STATE_PATH, PID_PATH
     RELAY_STYLE = args.relay_style
     if args.relay_port:
         RELAY_PORT = args.relay_port
@@ -425,6 +428,14 @@ def main():
         RELAY_SCRIPT = args.relay_script
     if args.relay_style == "gemini" and args.relay_port is None:
         RELAY_PORT = 9334
+    if args.state_file:
+        STATE_PATH = os.path.abspath(args.state_file)
+    if args.pid_file:
+        PID_PATH = os.path.abspath(args.pid_file)
+    if args.log_file:
+        _fh = open(os.path.abspath(args.log_file), "a", encoding="utf-8", buffering=1)
+        sys.stdout = _fh
+        sys.stderr = _fh
 
     state = load_state(args.reset)
 
