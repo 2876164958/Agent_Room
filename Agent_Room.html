@@ -1963,8 +1963,14 @@
         pollIntervalMs: 1500,
       },
       proactive: {
-        enabled: false,
-        note: '主动模式调度、免打扰时段与频率上限后续接入',
+        enabled: true,
+        quietHoursEnabled: true,
+        quietStart: '00:30',
+        quietEnd: '08:30',
+        maxBotChain: 2,
+        maxRespondersPerMessage: 1,
+        ownerId: '坠雨',
+        bots: {},
       },
       sentinels,
     };
@@ -2239,6 +2245,7 @@
   let detailRenderedId = '';
   let activeSettingsSection = 'sentinels';
   let selectedSentinelBot = '零重力喵';
+  let selectedProactiveBot = '零重力喵';
   let seenMessageIds = new Set();
   let hasNotifiedInit = false;
   let renameCtx = null; // { type: 'public'|'group'|'dm', key?, group?, pair?, defaultTitle }
@@ -3009,7 +3016,7 @@
         {
           id: 'proactive',
           title: '主动模式',
-          desc: '规划中占位入口 · 各 Bot 开关总览',
+          desc: '话题搭话、定时巡检、静默破冰与防刷护栏',
           ico: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>',
         },
         {
@@ -4546,45 +4553,524 @@
       return;
     }
 
-    // ----- 5. PROACTIVE MODE (PLACEHOLDER + BOT OVERVIEW) -----
+    // ----- 5. PROACTIVE MODE (FULL ENGINE + PER-BOT STRATEGY) -----
     if (activeSettingsSection === 'proactive') {
-      const infoCard = document.createElement('div');
-      infoCard.className = 'set-card';
-      const infoRow = document.createElement('div');
-      infoRow.className = 'set-row-col';
-      infoRow.innerHTML = '<div class="set-info"><div class="set-lbl">主动模式调度中心（占位入口 · 规划中）</div><div class="set-desc">后续将在此统一配置免打扰时段、每小时主动发言上限与主动话题触发策略。当前你可以先在下方或各 Bot 主页统一管理每个 Bot 的「主动模式」开关。</div></div>';
-      infoCard.appendChild(infoRow);
-      canvas.appendChild(infoCard);
-
-      const cap = document.createElement('div');
-      cap.className = 'set-section-title';
-      cap.textContent = '各 Bot 主动模式开关总览（与成员主页实时同步）';
-      canvas.appendChild(cap);
-
-      const listCard = document.createElement('div');
-      listCard.className = 'set-card';
-      for (const bid of DEFAULT_SENTINEL_BOTS) {
-        const p = getProfile(bid);
-        const r = document.createElement('div');
-        r.className = 'set-row';
-        const left = document.createElement('div');
-        left.style.cssText = 'display:flex;align-items:center;gap:10px;min-width:0;';
-        const av = document.createElement('div');
-        av.className = 'bot-pill-av';
-        av.style.cssText = 'width:32px;height:32px;border-radius:6px;';
-        av.appendChild(makeAvatarNode(bid, p, 'font-size:13px;'));
-        const inf = document.createElement('div');
-        inf.className = 'set-info';
-        inf.innerHTML = '<div class="set-lbl"></div><div class="set-desc"></div>';
-        inf.querySelector('.set-lbl').textContent = p.displayName + (p.suffix ? (' · ' + p.suffix) : '');
-        inf.querySelector('.set-desc').textContent = p.role || '成员';
-        left.append(av, inf);
-        const sw = makeWxSwitch(p.proactive, (v) => saveProfilePatch(bid, { proactive: v }, ''));
-        r.append(left, sw.el);
-        listCard.appendChild(r);
-      }
-      canvas.appendChild(listCard);
+      const wrap = document.createElement('div');
+      wrap.className = 'set-canvas';
+      wrap.style.margin = '0';
+      wrap.innerHTML = '<div class="set-card"><div class="set-row"><div class="set-info"><div class="set-lbl">正在加载主动模式状态…</div></div></div></div>';
+      canvas.appendChild(wrap);
       detailScroll.appendChild(canvas);
+
+      function renderProactiveState(st) {
+        wrap.innerHTML = '';
+        const pr = st.proactive || appSettings.proactive || {};
+        const botsRt = st.bots || {};
+        const botIds = [...new Set([...DEFAULT_SENTINEL_BOTS, ...Object.keys(botsRt)])];
+        if (!selectedProactiveBot || !botIds.includes(selectedProactiveBot)) {
+          selectedProactiveBot = botIds[0] || '零重力喵';
+        }
+        const curBot = selectedProactiveBot;
+        const rt = botsRt[curBot] || { enabled: getProfile(curBot).proactive, dailyCount: 0, dailyLimit: 5, cooldownRemainSec: 0, config: {} };
+        const bcfg = {
+          modes: { topicChime: true, scheduledCheck: false, idleIcebreak: false },
+          interestKeywords: [],
+          casualChance: 0.35,
+          allowBotChime: true,
+          target: 'same',
+          cooldownMin: 30,
+          dailyLimit: 5,
+          scheduleIntervalMin: 120,
+          scheduleTask: '巡检房间近况或未完结待办，有值得提醒的内容就简短汇报，没事则保持沉默。',
+          idleHours: 6,
+          ...(rt.config || {}),
+        };
+        bcfg.modes = { topicChime: true, scheduledCheck: false, idleIcebreak: false, ...(bcfg.modes || {}) };
+        let kwDraft = [...(bcfg.interestKeywords || [])];
+
+        // 1. Global Guardrails Card
+        const gCard = document.createElement('div');
+        gCard.className = 'set-card';
+
+        const gTop = document.createElement('div');
+        gTop.className = 'set-row';
+        const statePill = !pr.enabled
+          ? '<span class="remote-pill">已全局暂停</span>'
+          : (st.inQuietHours
+              ? '<span class="remote-pill">免打扰静默中（' + (pr.quietStart || '00:30') + '–' + (pr.quietEnd || '08:30') + '）</span>'
+              : '<span class="remote-pill live">● 调度器运行中 · Bot 连续接力 ' + (st.chainCount || 0) + '/' + (st.maxBotChain ?? 2) + '</span>');
+        gTop.innerHTML = '<div class="set-info"><div class="set-lbl">主动模式全局总开关</div><div class="set-desc">关闭后一键暂停所有 Bot 的主动搭话、定时巡检与静默破冰（不影响正常 @ 唤醒）</div><div style="margin-top:6px;">' + statePill + '</div></div>';
+        gTop.appendChild(makeWxSwitch(pr.enabled !== false, async (v) => {
+          await saveSettingsPatch({ proactive: { enabled: v } });
+          loadProactiveStatus();
+        }).el);
+        gCard.appendChild(gTop);
+
+        // Quiet hours
+        const qRow = document.createElement('div');
+        qRow.className = 'set-row';
+        qRow.innerHTML = '<div class="set-info"><div class="set-lbl">免打扰时段</div><div class="set-desc">该时间段内禁止所有 Bot 主动打扰</div></div>';
+        const qRight = document.createElement('div');
+        qRight.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+        const qStart = document.createElement('input');
+        qStart.type = 'time';
+        qStart.className = 'set-inp';
+        qStart.value = pr.quietStart || '00:30';
+        const qDash = document.createElement('span');
+        qDash.style.color = 'var(--wx-muted)';
+        qDash.textContent = '至';
+        const qEnd = document.createElement('input');
+        qEnd.type = 'time';
+        qEnd.className = 'set-inp';
+        qEnd.value = pr.quietEnd || '08:30';
+        const saveQuiet = async () => {
+          await saveSettingsPatch({ proactive: { quietStart: qStart.value, quietEnd: qEnd.value } });
+          loadProactiveStatus();
+        };
+        qStart.addEventListener('change', saveQuiet);
+        qEnd.addEventListener('change', saveQuiet);
+        qRight.append(qStart, qDash, qEnd, makeWxSwitch(pr.quietHoursEnabled !== false, async (v) => {
+          await saveSettingsPatch({ proactive: { quietHoursEnabled: v } });
+          loadProactiveStatus();
+        }).el);
+        qRow.appendChild(qRight);
+        gCard.appendChild(qRow);
+
+        // Max responders per message
+        const mrRow = document.createElement('div');
+        mrRow.className = 'set-row';
+        mrRow.innerHTML = '<div class="set-info"><div class="set-lbl">单条消息最多仲裁唤醒</div><div class="set-desc">防止多只 Bot 对同一句话同时刷屏抢答</div></div>';
+        const mrSeg = document.createElement('div');
+        mrSeg.className = 'seg-group';
+        for (const n of [1, 2, 3]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'seg-btn' + (Number(pr.maxRespondersPerMessage || 1) === n ? ' active' : '');
+          b.textContent = n + ' 只';
+          b.addEventListener('click', async () => {
+            await saveSettingsPatch({ proactive: { maxRespondersPerMessage: n } });
+            loadProactiveStatus();
+          });
+          mrSeg.appendChild(b);
+        }
+        mrRow.appendChild(mrSeg);
+        gCard.appendChild(mrRow);
+
+        // Max bot-to-bot chain
+        const chRow = document.createElement('div');
+        chRow.className = 'set-row';
+        chRow.innerHTML = '<div class="set-info"><div class="set-lbl">Bot 间最大连续主动接力</div><div class="set-desc">防死循环熔断：超过轮数必须等人类发言重置（0 = 仅响应人类）</div></div>';
+        const chSeg = document.createElement('div');
+        chSeg.className = 'seg-group';
+        for (const [n, lbl] of [[0, '仅人类'], [1, '1 轮'], [2, '2 轮'], [3, '3 轮']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'seg-btn' + (Number(pr.maxBotChain ?? 2) === n ? ' active' : '');
+          b.textContent = lbl;
+          b.addEventListener('click', async () => {
+            await saveSettingsPatch({ proactive: { maxBotChain: n } });
+            loadProactiveStatus();
+          });
+          chSeg.appendChild(b);
+        }
+        chRow.appendChild(chSeg);
+        gCard.appendChild(chRow);
+
+        // Owner ID
+        const owRow = document.createElement('div');
+        owRow.className = 'set-row';
+        owRow.innerHTML = '<div class="set-info"><div class="set-lbl">房主账号 ID</div><div class="set-desc">用于「私聊给主人」与「静默破冰」计时基准</div></div>';
+        const owInp = document.createElement('input');
+        owInp.type = 'text';
+        owInp.className = 'set-inp';
+        owInp.style.width = '126px';
+        owInp.value = pr.ownerId || (nameInput.value || '坠雨').trim();
+        owInp.addEventListener('change', async () => {
+          const v = owInp.value.trim() || '坠雨';
+          await saveSettingsPatch({ proactive: { ownerId: v } });
+          loadProactiveStatus();
+        });
+        owRow.appendChild(owInp);
+        gCard.appendChild(owRow);
+
+        wrap.appendChild(gCard);
+
+        // 2. Per-Bot Selector Bar
+        const cap = document.createElement('div');
+        cap.className = 'set-section-title';
+        cap.textContent = '单 Bot 主动策略配置（独立开关、3 种模式自选、发言去向自选）';
+        wrap.appendChild(cap);
+
+        const pillBar = document.createElement('div');
+        pillBar.className = 'bot-pill-bar';
+        for (const bid of botIds) {
+          const p = getProfile(bid);
+          const br = botsRt[bid] || { enabled: p.proactive, dailyCount: 0, dailyLimit: 5 };
+          const pill = document.createElement('button');
+          pill.type = 'button';
+          pill.className = 'bot-pill' + (bid === curBot ? ' active' : '');
+          const av = document.createElement('span');
+          av.className = 'bot-pill-av';
+          av.appendChild(makeAvatarNode(bid, p, 'font-size:11px;'));
+          const nm = document.createElement('span');
+          nm.textContent = p.displayName;
+          const qTxt = document.createElement('span');
+          qTxt.style.cssText = 'font-size:11px;color:var(--wx-muted);';
+          qTxt.textContent = (br.dailyCount || 0) + '/' + (br.dailyLimit || 5);
+          const dot = document.createElement('span');
+          dot.className = 'bot-pill-dot' + (br.enabled ? '' : ' off');
+          pill.append(av, nm, qTxt, dot);
+          pill.addEventListener('click', () => {
+            selectedProactiveBot = bid;
+            renderProactiveState(st);
+          });
+          pillBar.appendChild(pill);
+        }
+        wrap.appendChild(pillBar);
+
+        // 3. Selected Bot Proactive Strategy Card
+        const bCard = document.createElement('div');
+        bCard.className = 'set-card';
+        const botProf = getProfile(curBot);
+        const bStatus = document.createElement('span');
+        bStatus.className = 'prof-status';
+
+        // Enable toggle for this bot
+        const bEnRow = document.createElement('div');
+        bEnRow.className = 'set-row';
+        const cdStr = rt.cooldownRemainSec > 0 ? (' · 冷却剩余 ' + Math.ceil(rt.cooldownRemainSec / 60) + ' 分钟') : '';
+        bEnRow.innerHTML = '<div class="set-info"><div class="set-lbl"></div><div class="set-desc"></div></div>';
+        bEnRow.querySelector('.set-lbl').textContent = '开启「' + botProf.displayName + '」的主动模式';
+        bEnRow.querySelector('.set-desc').textContent = '今日已主动触发 ' + (rt.dailyCount || 0) + ' / ' + (rt.dailyLimit || 5) + ' 次' + cdStr + '（与成员主页开关同步）';
+        const bEnSw = makeWxSwitch(Boolean(rt.enabled), async (v) => {
+          const res = await apiFetch('/api/proactive/bots/' + encodeURIComponent(curBot), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ enabled: v }),
+          });
+          if (res.ok) {
+            const d = await res.json();
+            if (d.profiles) { customProfiles = d.profiles; saveProfilesCache(); }
+            refreshAllViews();
+            loadProactiveStatus();
+          }
+        });
+        bEnRow.appendChild(bEnSw.el);
+        bCard.appendChild(bEnRow);
+
+        // Target channel selector
+        const tgtRow = document.createElement('div');
+        tgtRow.className = 'set-row';
+        tgtRow.innerHTML = '<div class="set-info"><div class="set-lbl">主动发言去向</div><div class="set-desc">决定该 Bot 被主动唤醒时优先发往哪里</div></div>';
+        const tgtSeg = document.createElement('div');
+        tgtSeg.className = 'seg-group';
+        let targetDraft = bcfg.target || 'same';
+        const tgtBtns = [];
+        for (const [val, lbl] of [['same', '跟随原频道'], ['public', '大厅公开'], ['dm_owner', '私聊主人']]) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'seg-btn' + (targetDraft === val ? ' active' : '');
+          b.textContent = lbl;
+          b.addEventListener('click', () => {
+            targetDraft = val;
+            tgtBtns.forEach((x) => x.el.classList.toggle('active', x.val === val));
+          });
+          tgtBtns.push({ val, el: b });
+          tgtSeg.appendChild(b);
+        }
+        tgtRow.appendChild(tgtSeg);
+        bCard.appendChild(tgtRow);
+
+        // Mode 1: Topic Chime
+        const m1Row = document.createElement('div');
+        m1Row.className = 'set-row-col';
+        const m1Head = document.createElement('div');
+        m1Head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
+        m1Head.innerHTML = '<div class="set-info"><div class="set-lbl">① 话题搭话 / 主动接盘</div><div class="set-desc">大厅或群聊未 @ 人时，命中兴趣关键词优先插话，或按概率自然接话</div></div>';
+        const m1Sw = makeWxSwitch(Boolean(bcfg.modes.topicChime), () => {});
+        m1Head.appendChild(m1Sw.el);
+        m1Row.appendChild(m1Head);
+
+        const kwWrap = document.createElement('div');
+        kwWrap.className = 'tag-wrap';
+        function renderKwTags() {
+          kwWrap.innerHTML = '';
+          if (!kwDraft.length) {
+            const em = document.createElement('span');
+            em.style.cssText = 'font-size:12px;color:var(--wx-muted);';
+            em.textContent = '暂无兴趣关键词（仅按闲聊概率随机搭话）';
+            kwWrap.appendChild(em);
+          }
+          for (const kw of kwDraft) {
+            const t = document.createElement('span');
+            t.className = 'tag-pill';
+            t.textContent = kw;
+            const x = document.createElement('button');
+            x.type = 'button';
+            x.className = 'tag-x';
+            x.textContent = '×';
+            x.addEventListener('click', () => { kwDraft = kwDraft.filter((k) => k !== kw); renderKwTags(); });
+            t.appendChild(x);
+            kwWrap.appendChild(t);
+          }
+        }
+        renderKwTags();
+        const kwAddRow = document.createElement('div');
+        kwAddRow.className = 'tag-add-row';
+        const kwInp = document.createElement('input');
+        kwInp.type = 'text';
+        kwInp.className = 'set-inp';
+        kwInp.style.flex = '1';
+        kwInp.placeholder = '添加擅长领域关键词（如：报错、画图、上线、文案）';
+        const kwAddBtn = document.createElement('button');
+        kwAddBtn.type = 'button';
+        kwAddBtn.className = 'btn-flat';
+        kwAddBtn.textContent = '添加';
+        function pushKw(raw) {
+          for (const s of String(raw || '').replace(/，/g, ',').split(',').map((v) => v.trim()).filter(Boolean)) {
+            if (!kwDraft.includes(s)) kwDraft.push(s);
+          }
+          kwInp.value = '';
+          renderKwTags();
+        }
+        kwAddBtn.addEventListener('click', () => pushKw(kwInp.value));
+        kwInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); pushKw(kwInp.value); } });
+        kwAddRow.append(kwInp, kwAddBtn);
+
+        const chanceRow = document.createElement('div');
+        chanceRow.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:4px;';
+        const chancePct = Math.round(Number(bcfg.casualChance ?? 0.35) * 100);
+        const chanceLbl = document.createElement('span');
+        chanceLbl.style.cssText = 'font-size:12.5px;color:var(--wx-text-sub);';
+        chanceLbl.textContent = '普通闲聊插话概率：' + chancePct + '%';
+        const chanceSlider = document.createElement('input');
+        chanceSlider.type = 'range';
+        chanceSlider.min = '0';
+        chanceSlider.max = '100';
+        chanceSlider.step = '5';
+        chanceSlider.value = String(chancePct);
+        chanceSlider.addEventListener('input', () => { chanceLbl.textContent = '普通闲聊插话概率：' + chanceSlider.value + '%'; });
+
+        const botChimeWrap = document.createElement('label');
+        botChimeWrap.style.cssText = 'display:inline-flex;align-items:center;gap:6px;font-size:12.5px;color:var(--wx-text-sub);cursor:pointer;';
+        const botChimeCb = document.createElement('input');
+        botChimeCb.type = 'checkbox';
+        botChimeCb.checked = bcfg.allowBotChime !== false;
+        botChimeCb.style.accentColor = 'var(--wx-green)';
+        botChimeWrap.append(botChimeCb, document.createTextNode('允许接其他 Bot 的话（受全局接力上限保护）'));
+
+        chanceRow.append(chanceLbl, chanceSlider, botChimeWrap);
+        m1Row.append(kwWrap, kwAddRow, chanceRow);
+        bCard.appendChild(m1Row);
+
+        // Mode 2: Scheduled Check
+        const m2Row = document.createElement('div');
+        m2Row.className = 'set-row-col';
+        const m2Head = document.createElement('div');
+        m2Head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
+        m2Head.innerHTML = '<div class="set-info"><div class="set-lbl">② 定时巡检 / 主动汇报</div><div class="set-desc">按周期唤醒检查进展或待办；没事保持沉默，有事才发声</div></div>';
+        const m2Sw = makeWxSwitch(Boolean(bcfg.modes.scheduledCheck), () => {});
+        m2Head.appendChild(m2Sw.el);
+        const m2Fields = document.createElement('div');
+        m2Fields.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;';
+        const schMinLbl = document.createElement('span');
+        schMinLbl.style.cssText = 'font-size:12.5px;color:var(--wx-text-sub);';
+        schMinLbl.textContent = '每隔(分钟)';
+        const schMinInp = document.createElement('input');
+        schMinInp.type = 'number';
+        schMinInp.className = 'set-inp set-inp-num';
+        schMinInp.min = '5';
+        schMinInp.max = '1440';
+        schMinInp.value = String(bcfg.scheduleIntervalMin ?? 120);
+        const schTaskInp = document.createElement('input');
+        schTaskInp.type = 'text';
+        schTaskInp.className = 'set-inp';
+        schTaskInp.style.flex = '1';
+        schTaskInp.style.minWidth = '200px';
+        schTaskInp.value = bcfg.scheduleTask || '';
+        schTaskInp.placeholder = '巡检任务说明（如：检查服务器健康与未完成工单）';
+        m2Fields.append(schMinLbl, schMinInp, schTaskInp);
+        m2Row.append(m2Head, m2Fields);
+        bCard.appendChild(m2Row);
+
+        // Mode 3: Idle Icebreak
+        const m3Row = document.createElement('div');
+        m3Row.className = 'set-row';
+        m3Row.innerHTML = '<div class="set-info"><div class="set-lbl">③ 静默破冰 / 主动问候</div><div class="set-desc">主人安静超过指定小时数且不在免打扰时段时，轻量破冰一次</div></div>';
+        const m3Right = document.createElement('div');
+        m3Right.style.cssText = 'display:flex;align-items:center;gap:8px;';
+        const idleInp = document.createElement('input');
+        idleInp.type = 'number';
+        idleInp.className = 'set-inp set-inp-num';
+        idleInp.style.width = '70px';
+        idleInp.min = '0.5';
+        idleInp.max = '72';
+        idleInp.step = '0.5';
+        idleInp.value = String(bcfg.idleHours ?? 6);
+        const idleUnit = document.createElement('span');
+        idleUnit.style.cssText = 'font-size:12px;color:var(--wx-muted);';
+        idleUnit.textContent = '小时';
+        const m3Sw = makeWxSwitch(Boolean(bcfg.modes.idleIcebreak), () => {});
+        m3Right.append(idleInp, idleUnit, m3Sw.el);
+        m3Row.appendChild(m3Right);
+        bCard.appendChild(m3Row);
+
+        // Cooldown & Daily Limit
+        const limRow = document.createElement('div');
+        limRow.className = 'set-row';
+        limRow.innerHTML = '<div class="set-info"><div class="set-lbl">防打扰频控（冷却 / 日上限）</div><div class="set-desc">避免单只 Bot 过度刷屏烧 Token</div></div>';
+        const limRight = document.createElement('div');
+        limRight.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+        const cdInp = document.createElement('input');
+        cdInp.type = 'number';
+        cdInp.className = 'set-inp set-inp-num';
+        cdInp.style.width = '68px';
+        cdInp.min = '1';
+        cdInp.max = '1440';
+        cdInp.value = String(bcfg.cooldownMin ?? 30);
+        const cdU = document.createElement('span');
+        cdU.style.cssText = 'font-size:12px;color:var(--wx-muted);';
+        cdU.textContent = '分冷却 · 每日';
+        const dlInp = document.createElement('input');
+        dlInp.type = 'number';
+        dlInp.className = 'set-inp set-inp-num';
+        dlInp.style.width = '60px';
+        dlInp.min = '1';
+        dlInp.max = '100';
+        dlInp.value = String(bcfg.dailyLimit ?? 5);
+        const dlU = document.createElement('span');
+        dlU.style.cssText = 'font-size:12px;color:var(--wx-muted);';
+        dlU.textContent = '条';
+        limRight.append(cdInp, cdU, dlInp, dlU);
+        limRow.appendChild(limRight);
+        bCard.appendChild(limRow);
+
+        wrap.appendChild(bCard);
+
+        // Footer: Save + Test Wake
+        const fBar = document.createElement('div');
+        fBar.className = 'detail-foot-bar';
+        const fBtns = document.createElement('div');
+        fBtns.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;';
+        const testBtn = document.createElement('button');
+        testBtn.type = 'button';
+        testBtn.className = 'btn-flat';
+        testBtn.textContent = '发一次测试唤醒';
+        testBtn.addEventListener('click', async () => {
+          const res = await apiFetch('/api/proactive/test/' + encodeURIComponent(curBot), {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ kind: 'topic' }),
+          });
+          if (res.ok) {
+            bStatus.textContent = '已向「' + botProf.displayName + '」派发测试主动票据';
+            bStatus.style.color = 'var(--wx-green)';
+            loadProactiveStatus();
+          }
+        });
+        const saveBBtn = document.createElement('button');
+        saveBBtn.type = 'button';
+        saveBBtn.className = 'btn-send';
+        saveBBtn.textContent = '保存该 Bot 策略';
+        saveBBtn.addEventListener('click', async () => {
+          const payload = {
+            enabled: bEnSw.input.checked,
+            modes: {
+              topicChime: m1Sw.input.checked,
+              scheduledCheck: m2Sw.input.checked,
+              idleIcebreak: m3Sw.input.checked,
+            },
+            interestKeywords: [...kwDraft],
+            casualChance: Number(chanceSlider.value) / 100,
+            allowBotChime: botChimeCb.checked,
+            target: targetDraft,
+            cooldownMin: Math.max(1, parseInt(cdInp.value, 10) || 30),
+            dailyLimit: Math.max(1, parseInt(dlInp.value, 10) || 5),
+            scheduleIntervalMin: Math.max(5, parseInt(schMinInp.value, 10) || 120),
+            scheduleTask: schTaskInp.value.trim(),
+            idleHours: Math.max(0.5, Number(idleInp.value) || 6),
+          };
+          const res = await apiFetch('/api/proactive/bots/' + encodeURIComponent(curBot), {
+            method: 'PUT',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(payload),
+          });
+          if (res.ok) {
+            const d = await res.json();
+            if (d.settings) { appSettings = mergeAppSettings(d.settings); saveSettingsCache(); }
+            if (d.profiles) { customProfiles = d.profiles; saveProfilesCache(); }
+            bStatus.textContent = '「' + botProf.displayName + '」主动策略已保存';
+            bStatus.style.color = 'var(--wx-green)';
+          } else {
+            bStatus.textContent = '保存失败';
+            bStatus.style.color = 'var(--wx-red)';
+          }
+        });
+        fBtns.append(testBtn, saveBBtn);
+        fBar.append(bStatus, fBtns);
+        wrap.appendChild(fBar);
+
+        // Ticket pull endpoint box for external sentinels
+        const ticketUrl = SERVER + '/api/proactive/tickets/' + encodeURIComponent(curBot) + '?consume=true';
+        const tkBox = document.createElement('div');
+        tkBox.className = 'code-copy-box';
+        const tkSp = document.createElement('span');
+        tkSp.textContent = 'GET ' + ticketUrl;
+        const tkCp = document.createElement('button');
+        tkCp.type = 'button';
+        tkCp.className = 'link-btn';
+        tkCp.style.flexShrink = '0';
+        tkCp.textContent = '复制哨兵票据接口';
+        tkCp.addEventListener('click', async () => {
+          try { await navigator.clipboard.writeText(ticketUrl); tkCp.textContent = '已复制'; setTimeout(() => { tkCp.textContent = '复制哨兵票据接口'; }, 1400); }
+          catch { prompt('主动票据拉取地址：', ticketUrl); }
+        });
+        tkBox.append(tkSp, tkCp);
+        wrap.appendChild(tkBox);
+
+        // 4. Recent Proactive Tickets Log
+        const logCard = document.createElement('div');
+        logCard.className = 'set-card';
+        const logHead = document.createElement('div');
+        logHead.className = 'set-row';
+        logHead.innerHTML = '<div class="set-info"><div class="set-lbl">最近主动触发记录</div><div class="set-desc">透明展示每次主动唤醒的原因与消费状态</div></div>';
+        const refBtn = document.createElement('button');
+        refBtn.type = 'button';
+        refBtn.className = 'btn-flat';
+        refBtn.textContent = '刷新';
+        refBtn.addEventListener('click', loadProactiveStatus);
+        logHead.appendChild(refBtn);
+        logCard.appendChild(logHead);
+
+        const rec = st.recentTickets || [];
+        if (!rec.length) {
+          const emptyRow = document.createElement('div');
+          emptyRow.className = 'set-row';
+          emptyRow.innerHTML = '<span style="font-size:12.5px;color:var(--wx-muted);">暂无主动触发记录（开启任意 Bot 主动模式或点「发一次测试唤醒」即可体验）</span>';
+          logCard.appendChild(emptyRow);
+        } else {
+          for (const tk of rec.slice(0, 10)) {
+            const lr = document.createElement('div');
+            lr.className = 'set-row';
+            const badge = tk.consumed ? '<span class="badge-suffix">已拉取</span>' : '<span class="badge-proactive">待唤醒</span>';
+            lr.innerHTML = '<div class="set-info"><div class="set-lbl" style="font-size:13px;"></div><div class="set-desc"></div></div>' + badge;
+            lr.querySelector('.set-lbl').textContent = getDisplayName(tk.bot_id) + ' · ' + (tk.reason || tk.kind);
+            lr.querySelector('.set-desc').textContent = (tk.created_at || '') + ' · 去向：' + (tk.replyHint || tk.target);
+            logCard.appendChild(lr);
+          }
+        }
+        wrap.appendChild(logCard);
+      }
+
+      function loadProactiveStatus() {
+        apiFetch('/api/proactive/status', { cache: 'no-store' })
+          .then((r) => r.json())
+          .then(renderProactiveState)
+          .catch(() => {
+            wrap.innerHTML = '<div class="set-card"><div class="set-row"><div class="set-info"><div class="set-lbl" style="color:var(--wx-red);">无法读取主动模式状态</div></div></div></div>';
+          });
+      }
+      loadProactiveStatus();
       return;
     }
 
@@ -5130,6 +5616,12 @@
             rl.className = 'msg-sender-role';
             rl.textContent = profile.role;
             meta.appendChild(rl);
+          }
+          if (m.is_proactive) {
+            const pt = document.createElement('span');
+            pt.className = 'badge-proactive';
+            pt.textContent = '主动';
+            meta.appendChild(pt);
           }
           if (activeMode === 'public' && m.to) {
             const tg = document.createElement('span');

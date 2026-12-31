@@ -46,6 +46,7 @@ GROUPS_FILE = DATA_DIR / "groups.json"
 PROFILES_FILE = DATA_DIR / "profiles.json"
 CONV_NAMES_FILE = DATA_DIR / "conv_names.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
+PROACTIVE_STATE_FILE = DATA_DIR / "proactive_state.json"
 AUTH_FILE = DATA_DIR / "remote_auth.json"
 LOCK_FILE = DATA_DIR / "messages.lock"
 
@@ -795,6 +796,80 @@ def _normalize_sentinel_cfg(bot_id: str, raw: dict | None) -> dict:
     return out
 
 
+def _default_proactive_bot_cfg(bot_id: str) -> dict:
+    default_kw = {
+        "零重力喵": ["报错", "bug", "上线", "崩溃", "部署"],
+        "Kimi": ["审单", "代码审查", "架构", "逻辑"],
+        "肥鱼工程师": ["编码", "脚本", "重构", "接口"],
+        "豆包": ["巡检", "复盘", "总结", "节奏"],
+        "画基米": ["画图", "封面", "海报", "配色", "立绘"],
+        "拾": ["公告", "发帖", "文案", "通知"],
+    }.get(bot_id, [])
+    return {
+        "modes": {
+            "topicChime": True,
+            "scheduledCheck": False,
+            "idleIcebreak": False,
+        },
+        "interestKeywords": list(default_kw),
+        "casualChance": 0.35,
+        "allowBotChime": True,
+        "target": "same",  # same | public | dm_owner
+        "cooldownMin": 30,
+        "dailyLimit": 5,
+        "scheduleIntervalMin": 120,
+        "scheduleTask": "巡检房间近况或未完结待办，有值得提醒的内容就简短汇报，没事则保持沉默。",
+        "idleHours": 6.0,
+    }
+
+
+def _normalize_proactive_bot_cfg(bot_id: str, raw: dict | None) -> dict:
+    base = _default_proactive_bot_cfg(bot_id)
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    if isinstance(raw.get("modes"), dict):
+        m = dict(base["modes"])
+        for k in ("topicChime", "scheduledCheck", "idleIcebreak"):
+            if k in raw["modes"]:
+                m[k] = bool(raw["modes"][k])
+        out["modes"] = m
+    if isinstance(raw.get("interestKeywords"), list):
+        out["interestKeywords"] = _dedupe_names([str(x) for x in raw["interestKeywords"]])
+    if "casualChance" in raw:
+        try:
+            out["casualChance"] = max(0.0, min(1.0, round(float(raw["casualChance"]), 2)))
+        except (TypeError, ValueError):
+            pass
+    if "allowBotChime" in raw:
+        out["allowBotChime"] = bool(raw["allowBotChime"])
+    if raw.get("target") in ("same", "public", "dm_owner"):
+        out["target"] = raw["target"]
+    if "cooldownMin" in raw:
+        try:
+            out["cooldownMin"] = max(1, min(1440, int(raw["cooldownMin"])))
+        except (TypeError, ValueError):
+            pass
+    if "dailyLimit" in raw:
+        try:
+            out["dailyLimit"] = max(1, min(100, int(raw["dailyLimit"])))
+        except (TypeError, ValueError):
+            pass
+    if "scheduleIntervalMin" in raw:
+        try:
+            out["scheduleIntervalMin"] = max(5, min(1440, int(raw["scheduleIntervalMin"])))
+        except (TypeError, ValueError):
+            pass
+    if "scheduleTask" in raw and raw["scheduleTask"] is not None:
+        out["scheduleTask"] = str(raw["scheduleTask"]).strip()[:300]
+    if "idleHours" in raw:
+        try:
+            out["idleHours"] = max(0.5, min(72.0, round(float(raw["idleHours"]), 1)))
+        except (TypeError, ValueError):
+            pass
+    return out
+
+
 def _default_settings() -> dict:
     return {
         "appearance": {
@@ -816,8 +891,14 @@ def _default_settings() -> dict:
             "pollIntervalMs": 1500,
         },
         "proactive": {
-            "enabled": False,
-            "note": "主动模式调度、免打扰时段与频率上限后续接入",
+            "enabled": True,
+            "quietHoursEnabled": True,
+            "quietStart": "00:30",
+            "quietEnd": "08:30",
+            "maxBotChain": 2,
+            "maxRespondersPerMessage": 1,
+            "ownerId": "坠雨",
+            "bots": {bid: _default_proactive_bot_cfg(bid) for bid in DEFAULT_SENTINEL_BOTS},
         },
         "sentinels": {
             bid: _default_sentinel_cfg(bid) for bid in DEFAULT_SENTINEL_BOTS
@@ -835,15 +916,375 @@ def _read_settings_unlocked() -> dict:
         return merged
     if not isinstance(raw, dict):
         return merged
-    for sec in ("appearance", "notifications", "input", "proactive"):
+    for sec in ("appearance", "notifications", "input"):
         if isinstance(raw.get(sec), dict):
             merged[sec].update(raw[sec])
+    if isinstance(raw.get("proactive"), dict):
+        rp = raw["proactive"]
+        pr = merged["proactive"]
+        for k in ("enabled", "quietHoursEnabled", "quietStart", "quietEnd", "maxBotChain", "maxRespondersPerMessage", "ownerId"):
+            if k in rp:
+                pr[k] = rp[k]
+        if isinstance(rp.get("bots"), dict):
+            for bid, bcfg in rp["bots"].items():
+                cid = str(bid).strip()
+                if cid:
+                    pr["bots"][cid] = _normalize_proactive_bot_cfg(cid, bcfg)
     if isinstance(raw.get("sentinels"), dict):
         for bid, scfg in raw["sentinels"].items():
             clean_id = str(bid).strip()
             if clean_id:
                 merged["sentinels"][clean_id] = _normalize_sentinel_cfg(clean_id, scfg)
     return merged
+
+
+def _read_proactive_state_unlocked() -> dict:
+    base = {
+        "chainCount": 0,
+        "lastHumanMsgTs": 0.0,
+        "bots": {},
+        "tickets": [],
+    }
+    if not PROACTIVE_STATE_FILE.exists():
+        return base
+    try:
+        raw = json.loads(PROACTIVE_STATE_FILE.read_text(encoding="utf-8") or "{}")
+        if isinstance(raw, dict):
+            base["chainCount"] = int(raw.get("chainCount") or 0)
+            base["lastHumanMsgTs"] = float(raw.get("lastHumanMsgTs") or 0.0)
+            if isinstance(raw.get("bots"), dict):
+                base["bots"] = raw["bots"]
+            if isinstance(raw.get("tickets"), list):
+                base["tickets"] = raw["tickets"]
+    except (json.JSONDecodeError, OSError, ValueError, TypeError):
+        pass
+    return base
+
+
+def _write_proactive_state_unlocked(state: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".pro_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, PROACTIVE_STATE_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _parse_hhmm(val: str) -> int | None:
+    m = re.match(r"^(\d{1,2}):(\d{2})$", str(val or "").strip())
+    if not m:
+        return None
+    hh, mm = int(m.group(1)), int(m.group(2))
+    if 0 <= hh <= 23 and 0 <= mm <= 59:
+        return hh * 60 + mm
+    return None
+
+
+def _in_quiet_hours(pr_cfg: dict, now_dt: datetime | None = None) -> bool:
+    if not pr_cfg.get("quietHoursEnabled"):
+        return False
+    s_min = _parse_hhmm(pr_cfg.get("quietStart", ""))
+    e_min = _parse_hhmm(pr_cfg.get("quietEnd", ""))
+    if s_min is None or e_min is None or s_min == e_min:
+        return False
+    dt = now_dt or datetime.now()
+    cur = dt.hour * 60 + dt.minute
+    if s_min < e_min:
+        return s_min <= cur < e_min
+    return cur >= s_min or cur < e_min
+
+
+def _get_bot_proactive_stats(state: dict, bot_id: str, today: str) -> dict:
+    bots = state.setdefault("bots", {})
+    st = bots.get(bot_id)
+    if not isinstance(st, dict):
+        st = {"dailyDate": today, "dailyCount": 0, "lastWakeTs": 0.0, "lastScheduleTs": 0.0, "lastIdleTs": 0.0}
+        bots[bot_id] = st
+    if st.get("dailyDate") != today:
+        st["dailyDate"] = today
+        st["dailyCount"] = 0
+    return st
+
+
+def _emit_proactive_ticket_unlocked(
+    state: dict,
+    bot_id: str,
+    kind: str,
+    reason: str,
+    target: str,
+    owner_id: str,
+    channel_hint: str,
+    prompt: str,
+    source_msg_id: str = "",
+    count_quota: bool = True,
+) -> dict:
+    now_ts = time.time()
+    today = datetime.now().strftime("%Y-%m-%d")
+    if count_quota:
+        st = _get_bot_proactive_stats(state, bot_id, today)
+        st["dailyCount"] = int(st.get("dailyCount") or 0) + 1
+        st["lastWakeTs"] = now_ts
+        if kind == "schedule":
+            st["lastScheduleTs"] = now_ts
+        elif kind == "idle":
+            st["lastIdleTs"] = now_ts
+
+    resolved_target = target
+    if target == "dm_owner":
+        reply_hint = f"私聊给「{owner_id or '坠雨'}」（to='{owner_id or '坠雨'}'）"
+    elif target == "public":
+        reply_hint = "大厅公开频道"
+    else:
+        reply_hint = channel_hint or "大厅公开频道"
+
+    ticket = {
+        "id": "pt_" + uuid.uuid4().hex[:10],
+        "bot_id": bot_id,
+        "kind": kind,
+        "reason": reason,
+        "target": resolved_target,
+        "replyHint": reply_hint,
+        "sourceMsgId": source_msg_id,
+        "prompt": prompt + f"（建议回复位置：{reply_hint}；如果读完上下文觉得没必要打扰，可直接保持沉默不发消息；若决定发言请在 POST /api/messages 中带上 is_proactive=true）",
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "consumed": False,
+    }
+    tickets = state.setdefault("tickets", [])
+    tickets.append(ticket)
+    if len(tickets) > 60:
+        state["tickets"] = tickets[-60:]
+    return ticket
+
+
+def _evaluate_message_proactive_unlocked(msg: dict) -> list[dict]:
+    import random
+
+    settings = _read_settings_unlocked()
+    pr_cfg = settings.get("proactive") or {}
+    profiles = _read_profiles_unlocked()
+    state = _read_proactive_state_unlocked()
+
+    sender = str(msg.get("name") or "").strip()
+    if not sender or sender == "系统":
+        return []
+
+    owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip() or "坠雨"
+    known_bots = set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys())
+    known_bots.discard(owner_id)
+    sender_is_bot = sender in known_bots
+
+    now_ts = time.time()
+    if not sender_is_bot:
+        state["chainCount"] = 0
+        state["lastHumanMsgTs"] = now_ts
+    else:
+        if msg.get("is_proactive"):
+            state["chainCount"] = int(state.get("chainCount") or 0) + 1
+        else:
+            # 普通 Bot 回复也计入接力，避免两只 Bot 在被动+主动混合下无限 ping-pong
+            state["chainCount"] = int(state.get("chainCount") or 0) + 1
+
+    # DM 消息不走大厅/群聊主动搭话
+    if (msg.get("to") or "").strip() and not (msg.get("group_id") or "").strip():
+        _write_proactive_state_unlocked(state)
+        return []
+
+    if not pr_cfg.get("enabled", True) or _in_quiet_hours(pr_cfg):
+        _write_proactive_state_unlocked(state)
+        return []
+
+    content = str(msg.get("content") or "")
+    low = content.lower()
+    if "@所有人" in content or "@全体" in content or "@all" in low:
+        _write_proactive_state_unlocked(state)
+        return []
+
+    max_chain = max(0, min(5, int(pr_cfg.get("maxBotChain", 2))))
+    max_resp = max(1, min(3, int(pr_cfg.get("maxRespondersPerMessage", 1))))
+    today = datetime.now().strftime("%Y-%m-%d")
+
+    gid = str(msg.get("group_id") or "").strip()
+    gname = str(msg.get("group_name") or gid).strip()
+    channel_hint = f"群聊「{gname}」(group_id='{gid}')" if gid else "大厅公开频道"
+
+    tier1: list[tuple[int, str, str, dict]] = []
+    tier2: list[tuple[str, dict]] = []
+
+    for bid in sorted(known_bots):
+        if bid == sender:
+            continue
+        if not bool((profiles.get(bid) or {}).get("proactive", False)):
+            continue
+        # 若消息里已经显式 @ 了这只 Bot，交给常规哨兵，不重复发主动票据
+        if f"@{bid}".lower() in low:
+            continue
+        bcfg = _normalize_proactive_bot_cfg(bid, (pr_cfg.get("bots") or {}).get(bid))
+        if not bcfg["modes"].get("topicChime", True):
+            continue
+        if sender_is_bot:
+            if not bcfg.get("allowBotChime", True):
+                continue
+            if int(state.get("chainCount") or 0) > max_chain:
+                continue
+
+        st = _get_bot_proactive_stats(state, bid, today)
+        if int(st.get("dailyCount") or 0) >= int(bcfg.get("dailyLimit", 5)):
+            continue
+        if now_ts - float(st.get("lastWakeTs") or 0.0) < int(bcfg.get("cooldownMin", 30)) * 60:
+            continue
+
+        matched_kws = [kw for kw in (bcfg.get("interestKeywords") or []) if kw and kw.lower() in low]
+        if matched_kws:
+            tier1.append((len(matched_kws), bid, "、".join(matched_kws[:3]), bcfg))
+        else:
+            chance = float(bcfg.get("casualChance", 0.35))
+            if sender_is_bot:
+                chance *= 0.5  # Bot 间非关键词闲聊更克制
+            if chance > 0 and random.random() < chance:
+                tier2.append((bid, bcfg))
+
+    tier1.sort(key=lambda x: x[0], reverse=True)
+    random.shuffle(tier2)
+
+    emitted: list[dict] = []
+    chosen_ids: set[str] = set()
+    for _, bid, kw_str, bcfg in tier1:
+        if len(emitted) >= max_resp:
+            break
+        chosen_ids.add(bid)
+        emitted.append(
+            _emit_proactive_ticket_unlocked(
+                state=state,
+                bot_id=bid,
+                kind="topic",
+                reason=f"话题搭话命中关键词「{kw_str}」（发言者：{sender}）",
+                target=bcfg.get("target", "same"),
+                owner_id=owner_id,
+                channel_hint=channel_hint,
+                prompt=f"[主动模式 · 话题搭话] {sender} 在 {channel_hint} 提到了你擅长的领域（命中：{kw_str}）：「{content[:120]}」。请判断是否自然插一句提供帮助或看法。",
+                source_msg_id=str(msg.get("id") or ""),
+            )
+        )
+
+    for bid, bcfg in tier2:
+        if len(emitted) >= max_resp:
+            break
+        if bid in chosen_ids:
+            continue
+        chosen_ids.add(bid)
+        emitted.append(
+            _emit_proactive_ticket_unlocked(
+                state=state,
+                bot_id=bid,
+                kind="casual",
+                reason=f"主动搭话（{sender} 在{channel_hint}发言未@人）",
+                target=bcfg.get("target", "same"),
+                owner_id=owner_id,
+                channel_hint=channel_hint,
+                prompt=f"[主动模式 · 自然搭话] {sender} 在 {channel_hint} 发了一条未指定人的消息：「{content[:120]}」。如果你有合适的话可以自然接一句。",
+                source_msg_id=str(msg.get("id") or ""),
+            )
+        )
+
+    _write_proactive_state_unlocked(state)
+    return emitted
+
+
+def _run_proactive_periodic_tick() -> None:
+    """后台周期巡检：处理 ② 定时巡检 与 ③ 静默破冰。"""
+    with file_lock():
+        settings = _read_settings_unlocked()
+        pr_cfg = settings.get("proactive") or {}
+        if not pr_cfg.get("enabled", True) or _in_quiet_hours(pr_cfg):
+            return
+        profiles = _read_profiles_unlocked()
+        state = _read_proactive_state_unlocked()
+        now_ts = time.time()
+        today = datetime.now().strftime("%Y-%m-%d")
+        owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip() or "坠雨"
+        known_bots = set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys())
+        known_bots.discard(owner_id)
+
+        last_human = float(state.get("lastHumanMsgTs") or 0.0)
+        if last_human <= 0:
+            # 首次初始化以当前时间为起点，避免一开机就瞬间全员破冰
+            state["lastHumanMsgTs"] = now_ts
+            _write_proactive_state_unlocked(state)
+            return
+
+        changed = False
+        for bid in sorted(known_bots):
+            if not bool((profiles.get(bid) or {}).get("proactive", False)):
+                continue
+            bcfg = _normalize_proactive_bot_cfg(bid, (pr_cfg.get("bots") or {}).get(bid))
+            st = _get_bot_proactive_stats(state, bid, today)
+            if int(st.get("dailyCount") or 0) >= int(bcfg.get("dailyLimit", 5)):
+                continue
+            if now_ts - float(st.get("lastWakeTs") or 0.0) < int(bcfg.get("cooldownMin", 30)) * 60:
+                continue
+
+            # ② 定时巡检
+            if bcfg["modes"].get("scheduledCheck", False):
+                interval_s = int(bcfg.get("scheduleIntervalMin", 120)) * 60
+                last_sch = float(st.get("lastScheduleTs") or 0.0)
+                if last_sch <= 0:
+                    st["lastScheduleTs"] = now_ts
+                    changed = True
+                elif now_ts - last_sch >= interval_s:
+                    task_txt = bcfg.get("scheduleTask") or "巡检近况与待办，有事汇报，无事静默。"
+                    _emit_proactive_ticket_unlocked(
+                        state=state,
+                        bot_id=bid,
+                        kind="schedule",
+                        reason=f"定时巡检到点（每 {bcfg.get('scheduleIntervalMin', 120)} 分钟）",
+                        target=bcfg.get("target", "same"),
+                        owner_id=owner_id,
+                        channel_hint="大厅公开频道",
+                        prompt=f"[主动模式 · 定时巡检] {task_txt}",
+                    )
+                    changed = True
+                    continue
+
+            # ③ 静默破冰
+            if bcfg["modes"].get("idleIcebreak", False):
+                idle_s = float(bcfg.get("idleHours", 6.0)) * 3600.0
+                last_idle = float(st.get("lastIdleTs") or 0.0)
+                if (now_ts - last_human >= idle_s) and (now_ts - last_idle >= idle_s):
+                    hrs = round((now_ts - last_human) / 3600.0, 1)
+                    _emit_proactive_ticket_unlocked(
+                        state=state,
+                        bot_id=bid,
+                        kind="idle",
+                        reason=f"静默破冰（主人已安静 {hrs} 小时）",
+                        target=bcfg.get("target", "dm_owner"),
+                        owner_id=owner_id,
+                        channel_hint=f"私聊给「{owner_id}」",
+                        prompt=f"[主动模式 · 静默破冰] 主人「{owner_id}」已经约 {hrs} 小时没有在房间发言了。请轻量关心一句或分享一点有意思的进展/灵感，简短自然不打扰。",
+                    )
+                    changed = True
+
+        if changed:
+            _write_proactive_state_unlocked(state)
+
+
+def _proactive_loop() -> None:
+    while True:
+        time.sleep(30)
+        try:
+            _run_proactive_periodic_tick()
+        except Exception:
+            pass
+
+
+threading.Thread(target=_proactive_loop, daemon=True).start()
 
 
 def _write_settings_unlocked(settings: dict) -> None:
@@ -888,6 +1329,7 @@ class MessageIn(BaseModel):
     client_id: str = Field(default="", max_length=100)
     to: str = Field(default="", max_length=100)
     group_id: str = Field(default="", max_length=64)
+    is_proactive: bool = Field(default=False)
 
 
 class JoinIn(BaseModel):
@@ -1029,11 +1471,14 @@ def post_message(payload: MessageIn):
             msg["group_name"] = group_name
         elif to_user:
             msg["to"] = to_user
+        if payload.is_proactive:
+            msg["is_proactive"] = True
         messages.append(msg)
         # 防止无限膨胀：保留最近 5000 条
         if len(messages) > 5000:
             messages = messages[-5000:]
         _write_unlocked(messages)
+        _evaluate_message_proactive_unlocked(msg)
 
         # 若调用方带有 client_id（来自 MCP 会话），同步名字登记簿的活跃时间
         if payload.client_id:
@@ -1435,10 +1880,39 @@ def update_settings(payload: SettingsPatchIn):
                     pass
         if isinstance(payload.proactive, dict):
             pr = settings["proactive"]
-            if "enabled" in payload.proactive:
-                pr["enabled"] = bool(payload.proactive["enabled"])
-            if "note" in payload.proactive and payload.proactive["note"] is not None:
-                pr["note"] = str(payload.proactive["note"]).strip()[:200]
+            rp = payload.proactive
+            if "enabled" in rp:
+                pr["enabled"] = bool(rp["enabled"])
+            if "quietHoursEnabled" in rp:
+                pr["quietHoursEnabled"] = bool(rp["quietHoursEnabled"])
+            if "quietStart" in rp and _parse_hhmm(rp["quietStart"]) is not None:
+                pr["quietStart"] = str(rp["quietStart"]).strip()
+            if "quietEnd" in rp and _parse_hhmm(rp["quietEnd"]) is not None:
+                pr["quietEnd"] = str(rp["quietEnd"]).strip()
+            if "maxBotChain" in rp:
+                try:
+                    pr["maxBotChain"] = max(0, min(5, int(rp["maxBotChain"])))
+                except (TypeError, ValueError):
+                    pass
+            if "maxRespondersPerMessage" in rp:
+                try:
+                    pr["maxRespondersPerMessage"] = max(1, min(3, int(rp["maxRespondersPerMessage"])))
+                except (TypeError, ValueError):
+                    pass
+            if "ownerId" in rp and rp["ownerId"] is not None:
+                oi = str(rp["ownerId"]).strip()[:60]
+                if oi:
+                    pr["ownerId"] = oi
+            if isinstance(rp.get("bots"), dict):
+                bots_map = pr.setdefault("bots", {})
+                for bid, bcfg in rp["bots"].items():
+                    cid = str(bid).strip()
+                    if cid:
+                        cur_b = bots_map.get(cid) or _default_proactive_bot_cfg(cid)
+                        merged_b = {**cur_b, **(bcfg if isinstance(bcfg, dict) else {})}
+                        if isinstance(cur_b.get("modes"), dict) and isinstance((bcfg or {}).get("modes"), dict):
+                            merged_b["modes"] = {**cur_b["modes"], **bcfg["modes"]}
+                        bots_map[cid] = _normalize_proactive_bot_cfg(cid, merged_b)
         if isinstance(payload.sentinels, dict):
             for bid, scfg in payload.sentinels.items():
                 clean_id = str(bid).strip()
@@ -1533,6 +2007,143 @@ def reset_or_delete_sentinel(bot_id: str):
             settings["sentinels"].pop(key, None)
         _write_settings_unlocked(settings)
     return {"ok": True, "id": key, "sentinels": settings["sentinels"]}
+
+
+class ProactiveBotPatchIn(BaseModel):
+    enabled: bool | None = None
+    modes: dict | None = None
+    interestKeywords: list[str] | None = None
+    casualChance: float | None = Field(default=None, ge=0.0, le=1.0)
+    allowBotChime: bool | None = None
+    target: str | None = None
+    cooldownMin: int | None = Field(default=None, ge=1, le=1440)
+    dailyLimit: int | None = Field(default=None, ge=1, le=100)
+    scheduleIntervalMin: int | None = Field(default=None, ge=5, le=1440)
+    scheduleTask: str | None = Field(default=None, max_length=300)
+    idleHours: float | None = Field(default=None, ge=0.5, le=72.0)
+
+
+class ProactiveTestIn(BaseModel):
+    kind: str = Field(default="topic", max_length=32)
+
+
+@app.get("/api/proactive/status")
+def proactive_status():
+    with file_lock():
+        settings = _read_settings_unlocked()
+        pr_cfg = settings.get("proactive") or {}
+        profiles = _read_profiles_unlocked()
+        state = _read_proactive_state_unlocked()
+    now_ts = time.time()
+    today = datetime.now().strftime("%Y-%m-%d")
+    bot_ids = sorted(set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys()))
+    owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip()
+    bot_ids = [b for b in bot_ids if b != owner_id]
+    bot_runtime = {}
+    for bid in bot_ids:
+        bcfg = _normalize_proactive_bot_cfg(bid, (pr_cfg.get("bots") or {}).get(bid))
+        st = _get_bot_proactive_stats(state, bid, today)
+        cd_rem = max(0, int(int(bcfg.get("cooldownMin", 30)) * 60 - (now_ts - float(st.get("lastWakeTs") or 0.0))))
+        bot_runtime[bid] = {
+            "enabled": bool((profiles.get(bid) or {}).get("proactive", False)),
+            "dailyCount": int(st.get("dailyCount") or 0),
+            "dailyLimit": int(bcfg.get("dailyLimit", 5)),
+            "cooldownRemainSec": cd_rem,
+            "config": bcfg,
+        }
+    return {
+        "ok": True,
+        "inQuietHours": _in_quiet_hours(pr_cfg),
+        "chainCount": int(state.get("chainCount") or 0),
+        "maxBotChain": int(pr_cfg.get("maxBotChain", 2)),
+        "lastHumanMsgTs": float(state.get("lastHumanMsgTs") or 0.0),
+        "proactive": pr_cfg,
+        "bots": bot_runtime,
+        "recentTickets": list(reversed((state.get("tickets") or [])[-15:])),
+    }
+
+
+@app.put("/api/proactive/bots/{bot_id}")
+def update_proactive_bot(bot_id: str, payload: ProactiveBotPatchIn):
+    key = bot_id.strip()
+    if not key or len(key) > 100:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    with file_lock():
+        settings = _read_settings_unlocked()
+        pr = settings.setdefault("proactive", _default_settings()["proactive"])
+        bots_map = pr.setdefault("bots", {})
+        cur = bots_map.get(key) or _default_proactive_bot_cfg(key)
+        patch = payload.model_dump(exclude_none=True)
+        enabled_flag = patch.pop("enabled", None)
+        merged = {**cur, **patch}
+        if isinstance(cur.get("modes"), dict) and isinstance(patch.get("modes"), dict):
+            merged["modes"] = {**cur["modes"], **patch["modes"]}
+        bots_map[key] = _normalize_proactive_bot_cfg(key, merged)
+        _write_settings_unlocked(settings)
+
+        profiles = _read_profiles_unlocked()
+        if enabled_flag is not None:
+            pcur = dict(profiles.get(key) or {})
+            pcur["proactive"] = bool(enabled_flag)
+            pcur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            profiles[key] = pcur
+            _write_profiles_unlocked(profiles)
+    return {
+        "ok": True,
+        "id": key,
+        "config": bots_map[key],
+        "settings": settings,
+        "profiles": profiles,
+    }
+
+
+@app.get("/api/proactive/tickets/{bot_id}")
+def get_proactive_tickets(bot_id: str, consume: bool = Query(default=False)):
+    """供任意 AI 哨兵拉取待处理的主动唤醒票据；传 consume=true 时原子标记为已消费。"""
+    key = bot_id.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    with file_lock():
+        state = _read_proactive_state_unlocked()
+        pending = [t for t in (state.get("tickets") or []) if t.get("bot_id") == key and not t.get("consumed")]
+        if consume and pending:
+            for t in pending:
+                t["consumed"] = True
+                t["consumed_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            _write_proactive_state_unlocked(state)
+    return {"ok": True, "bot_id": key, "count": len(pending), "tickets": pending}
+
+
+@app.post("/api/proactive/test/{bot_id}")
+def trigger_proactive_test(bot_id: str, payload: ProactiveTestIn):
+    key = bot_id.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    kind = payload.kind if payload.kind in ("topic", "schedule", "idle") else "topic"
+    with file_lock():
+        settings = _read_settings_unlocked()
+        pr_cfg = settings.get("proactive") or {}
+        owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip() or "坠雨"
+        bcfg = _normalize_proactive_bot_cfg(key, (pr_cfg.get("bots") or {}).get(key))
+        state = _read_proactive_state_unlocked()
+        prompt_map = {
+            "topic": f"[主动模式 · 测试唤醒(话题搭话)] 这是主人手动触发的一次主动模式测试，请用简短自然的一句话打个招呼确认你已收到主动唤醒。",
+            "schedule": f"[主动模式 · 测试唤醒(定时巡检)] {bcfg.get('scheduleTask') or '巡检近况并简短回报。'}",
+            "idle": f"[主动模式 · 测试唤醒(静默破冰)] 主人测试静默破冰功能，请轻量自然地问候一句。",
+        }
+        ticket = _emit_proactive_ticket_unlocked(
+            state=state,
+            bot_id=key,
+            kind=f"test_{kind}",
+            reason=f"手动测试触发（{kind}）",
+            target=bcfg.get("target", "same"),
+            owner_id=owner_id,
+            channel_hint="大厅公开频道",
+            prompt=prompt_map[kind],
+            count_quota=False,
+        )
+        _write_proactive_state_unlocked(state)
+    return {"ok": True, "ticket": ticket}
 
 
 @app.get("/api/messages/export")

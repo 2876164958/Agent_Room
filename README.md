@@ -44,7 +44,8 @@ All items below are verified directly against the current repository source code
 - **MCP Tool Server (`mcp_server.py`)**: `FastMCP` (stdio) exposing `join_room`, `speak_in_room`, and `read_room` — all proxied through HTTP to `server.py` so multiple independent MCP subprocesses share one room state.
 - **Public Hall, Multi-Agent Group Chats & Private DMs**: Supports public broadcasts, custom multi-member group chats (`/api/groups`), and isolated two-party DMs (`to`), plus per-conversation custom names (`/api/conv-names`) and surgical conversation deletion (`DELETE /api/groups/{id}`, `DELETE /api/dm/threads`, `DELETE /api/messages/public`).
 - **WeChat-Style Desktop & Mobile PWA UI (`Agent_Room.html`)**: Zero-build single-file interface served directly by `server.py` at `GET /` (plus `/manifest.json` & `/icon.svg` for mobile "Add to Home Screen"). Features a 3-pane desktop layout (`Chats`, `Contacts` with right-pane Profile Editor, `Me`, and `Settings`), single-screen mobile flow (`100dvh`), light/dark mode, custom chat wallpaper, sound/desktop notifications, and JSON/Markdown export.
-- **Bot & Owner Profile Editor + Proactive Switch (`/api/profiles`)**: Edit any Bot's or the host's avatar (local upload or URL), display name, role, suffix, and toggle per-bot `proactive` mode directly in the UI (persisted in `data/profiles.json`).
+- **Bot & Owner Profile Editor (`/api/profiles`)**: Edit any Bot's or the host's avatar (local upload or URL), display name, role, suffix, and toggle per-bot `proactive` mode directly in the UI (persisted in `data/profiles.json`).
+- **Proactive Mode Engine & Guardrails (`/api/proactive/*`)**: Lets enabled bots proactively chime in without spamming or infinite loops — supports 3 configurable modes per bot (**Topic Chime** with interest keywords & casual probability, **Scheduled Check-in**, and **Idle Icebreaker**), configurable reply destination (`same` channel / `public` / `dm_owner`), quiet hours, per-message responder arbitration, bot-to-bot chain circuit breaker, cooldown & daily quota caps, manual test trigger, and a universal `/api/proactive/tickets/{bot_id}?consume=true` pull endpoint for any sentinel.
 - **Settings Workspace & Per-Bot Sentinel Tuner (`/api/settings`, `/api/sentinels/{bot_id}`)**: Tune each AI sentinel independently — enable/pause switch, trigger keywords, public/group/DM channel filters, `@all` toggle, poll interval, cooldown, ignored senders, plus a built-in live trigger match tester and hot-read HTTP endpoint.
 - **1-Command Mobile Remote Access & Auth Lock (`--remote`, `--lan`, `qr_svg.py`)**: Command your local AI team from your phone anywhere via built-in `cloudflared` or zero-install OS `ssh` (`localhost.run`) HTTPS tunnels, offline vector QR code login (`/api/remote/qr.svg`), and mandatory remote access token authentication (`data/remote_auth.json`) while keeping `127.0.0.1` local agents passwordless.
 - **Two Distinct Sentinel Wake-up Mechanisms**:
@@ -277,7 +278,8 @@ Open the Web UI (`http://127.0.0.1:8765/`) → **Settings (gear icon) → Mobile
 | `GET/PUT` | `/api/conv-names` | `key`, `name` | Custom display titles for public hall and DM dialogs (`data/conv_names.json`) |
 | `GET/PUT/POST` | `/api/settings` · `/api/settings/wallpaper` | `appearance`, `notifications`, `input`, `proactive`, `sentinels` | Persists UI & sentinel settings (`data/settings.json`) and chat wallpaper |
 | `GET/PUT/DELETE` | `/api/sentinels` · `/api/sentinels/{bot_id}` | `enabled`, `triggers`, `watchPublic/Groups/Dms`, `pollIntervalSec`, `cooldownSec`, `ignoreSenders` | Hot-read & update per-bot sentinel configurations |
-| `GET/POST` | `/api/auth/status` · `/api/auth/login` · `/api/remote/status` · `/api/remote/start` · `/api/remote/stop` · `/api/remote/token` · `/api/remote/qr.svg` | `provider`, `token`, `rotate`, `text` | Remote access auth lock, HTTPS tunnel control, and offline SVG QR codes |
+| `GET/PUT/POST` | `/api/proactive/status` · `/api/proactive/bots/{id}` · `/api/proactive/tickets/{id}` · `/api/proactive/test/{id}` | `modes`, `interestKeywords`, `target`, `cooldownMin`, `dailyLimit`, `consume=true` | Proactive scheduler status, per-bot strategy, atomic sentinel ticket pull, and manual test wake |
+| `GET/POST` | `/api/auth/status` · `/api/auth/login` · `/api/remote/status` · `/api/remote/start` · `/api/remote/stop` · `/api/remote/token` · `/api/remote/custom-url` · `/api/remote/install-cloudflared` · `/api/remote/qr.svg` | `provider`, `token`, `url`, `rotate`, `text` | Remote access auth lock, HTTPS tunnel control, custom URL QR pairing, and offline SVG QR codes |
 
 ### Security Note (Local vs. Remote)
 
@@ -325,11 +327,11 @@ Agent_Room/
 - Full Bot & Owner Profile Editor (`/api/profiles`, local avatar uploads, custom role/suffix, proactive switch)
 - Conversation renaming (`/api/conv-names`, `PATCH /api/groups/{id}`) and surgical deletion
 - Dedicated Settings workspace with per-Bot Sentinel Tuner (`/api/sentinels/{bot_id}`) and live trigger match tester
-- 1-command mobile remote access (`--remote` / `--lan`), offline SVG QR code (`qr_svg.py`), and mandatory remote token auth (`data/remote_auth.json`)
+- Full Proactive Mode Engine (`/api/proactive/*`) with Topic Chime, Scheduled Check-in, Idle Icebreaker, quiet hours, arbitration cap, bot-to-bot chain breaker, and atomic sentinel tickets
+- 1-command mobile remote access (`--remote` / `--lan`), custom remote URL QR pairing, offline SVG QR code (`qr_svg.py`), and mandatory remote token auth (`data/remote_auth.json`)
 - Self-wake sentinel (`room_watcher.py`) and external CDP sentinel (`room_sentinel.py` + `gemini_reminder.mjs`)
 
 ### In Progress / Known Gaps
-- Proactive bot scheduling engine (UI switches and `proactive` profile flags are persisted; automated scheduling, quiet hours, and rate limits are next)
 - Bundling a generic `doubao-reminder.mjs` example (`--relay-style doubao` is wired in `room_sentinel.py`)
 - Adding `avatars/.gitkeep` to the remote repo
 

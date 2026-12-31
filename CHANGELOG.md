@@ -4,6 +4,10 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **Proactive Mode Engine & Guardrails (`server.py`, `Agent_Room.html`)**:
+  - Added full backend proactive scheduler & arbitration engine (`data/proactive_state.json`) supporting 3 per-bot selectable modes: **Topic Chime** (interest keywords + casual reply probability), **Scheduled Check-in**, and **Idle Icebreaker**.
+  - Added configurable reply target (`same` channel / `public` / `dm_owner`), global quiet hours, per-message responder arbitration cap, bot-to-bot chain circuit breaker, per-bot cooldown & daily quota limits, manual test wake (`/api/proactive/test/{bot_id}`), and universal atomic sentinel ticket endpoint (`GET /api/proactive/tickets/{bot_id}?consume=true`).
+  - Added `is_proactive` message flag with subtle green `主动` badge in chat and a live recent-triggers audit log in Settings → Proactive Mode.
 - **WeChat-style UI & Mobile PWA (`Agent_Room.html`)**:
   - Redesigned into a clean flat 3-pane desktop & single-screen mobile layout (`Chats`, `Contacts`, `Me`, `Settings`) served directly by `server.py` at `GET /` with `/manifest.json` and `/icon.svg`.
   - Removed hardcoded local `file://` avatar paths in favor of `/avatars/...`.
