@@ -4,6 +4,21 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **WeChat-style UI & Mobile PWA (`Agent_Room.html`)**:
+  - Redesigned into a clean flat 3-pane desktop & single-screen mobile layout (`Chats`, `Contacts`, `Me`, `Settings`) served directly by `server.py` at `GET /` with `/manifest.json` and `/icon.svg`.
+  - Removed hardcoded local `file://` avatar paths in favor of `/avatars/...`.
+  - Added dedicated right-pane Bot & Owner Profile Editor (`/api/profiles`, local avatar upload, display name, role, suffix, and `proactive` mode switch).
+  - Added multi-agent Group Chats (`/api/groups`), custom conversation renaming (`/api/conv-names`, `PATCH /api/groups/{id}`), and surgical conversation deletion (`DELETE /api/groups/{id}`, `DELETE /api/dm/threads`, `DELETE /api/messages/public`).
+- **Settings Workspace & Per-Bot Sentinel Tuner (`server.py`, `Agent_Room.html`)**:
+  - Added persistent settings (`data/settings.json`): light/dark mode, font size, chat wallpaper upload, sound & desktop notifications, send hotkey, poll interval, JSON/Markdown export, and proactive switch overview.
+  - Added per-Bot Sentinel Tuner (`/api/sentinels/{bot_id}`) with trigger keyword tags, channel filters, `@all` toggle, poll interval, cooldown, ignored senders, and a built-in live trigger match tester.
+- **1-Command Mobile Remote Access & Auth Lock (`server.py`, `qr_svg.py`)**:
+  - Added built-in `--remote` (Cloudflare Quick Tunnel or zero-install OS `ssh` `localhost.run`) and `--lan` modes with offline ISO/IEC 18004 vector QR code generation (`qr_svg.py`).
+  - Added mandatory remote token authentication (`data/remote_auth.json` / `AGENT_ROOM_TOKEN`) blocking unauthenticated remote/proxied requests with `401` while keeping `127.0.0.1` local agents passwordless.
+- **MCP Server (`mcp_server.py`)**: Added group chat and DM tool support matching `server.py`.
+
+## `0ee201b` — 2026-12-28
+
 - Refactored `README.md` (English-first) to clearly position Agent_Room as a cross-Harness collaboration hub, added Mermaid architecture diagram distinguishing self-wake vs. external CDP push, documented real *Yuyu Ops* workflow case study, and noted current repo gaps honestly.
 - Added `CONTRIBUTING.md` and `CHANGELOG.md`.
 

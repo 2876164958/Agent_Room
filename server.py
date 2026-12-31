@@ -6,27 +6,52 @@ Agent_Room 本地消息中枢 (FastAPI)
 """
 from __future__ import annotations
 
+import argparse
+import atexit
+import base64
+import hashlib
 import json
 import os
+import re
+import secrets
+import shutil
+import socket
+import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
 from pathlib import Path
 
 import uvicorn
-from fastapi import FastAPI, Query
+from fastapi import FastAPI, HTTPException, Query, Request
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
+import qr_svg
+
 BASE_DIR = Path(__file__).resolve().parent
+HTML_FILE = BASE_DIR / "Agent_Room.html"
 DATA_DIR = BASE_DIR / "data"
+AVATARS_DIR = BASE_DIR / "avatars"
 DATA_FILE = DATA_DIR / "messages.json"
 MEMBERS_FILE = DATA_DIR / "members.json"
+GROUPS_FILE = DATA_DIR / "groups.json"
+PROFILES_FILE = DATA_DIR / "profiles.json"
+CONV_NAMES_FILE = DATA_DIR / "conv_names.json"
+SETTINGS_FILE = DATA_DIR / "settings.json"
+AUTH_FILE = DATA_DIR / "remote_auth.json"
 LOCK_FILE = DATA_DIR / "messages.lock"
+
+SERVER_HOST = "127.0.0.1"
+SERVER_PORT = 8765
+
+DEFAULT_SENTINEL_BOTS = ["零重力喵", "Kimi", "肥鱼工程师", "豆包", "画基米", "拾"]
 
 # 名字认领登记簿：超过 6 小时未活动的名字视为释放（防止客户端退出后占着名字不放）
 MEMBER_TTL_SECONDS = 6 * 3600
@@ -51,6 +76,305 @@ app.add_middleware(
     allow_methods=["*"],
     allow_headers=["*"],
 )
+
+
+_PUBLIC_PATHS = {
+    "/",
+    "/index.html",
+    "/manifest.json",
+    "/icon.svg",
+    "/api/health",
+    "/api/auth/status",
+    "/api/auth/login",
+    "/api/auth/logout",
+}
+
+
+def _read_auth_unlocked() -> dict:
+    env_tok = (os.environ.get("AGENT_ROOM_TOKEN") or "").strip()
+    data: dict = {}
+    if AUTH_FILE.exists():
+        try:
+            raw = json.loads(AUTH_FILE.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                data = raw
+        except (json.JSONDecodeError, OSError):
+            data = {}
+    if env_tok:
+        data["token"] = env_tok
+    elif not str(data.get("token") or "").strip():
+        data["token"] = secrets.token_urlsafe(14)
+        DATA_DIR.mkdir(parents=True, exist_ok=True)
+        fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".auth_", suffix=".tmp")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(data, f, ensure_ascii=False, indent=2)
+                f.flush()
+                os.fsync(f.fileno())
+            os.replace(tmp_path, AUTH_FILE)
+        finally:
+            if os.path.exists(tmp_path):
+                try:
+                    os.remove(tmp_path)
+                except OSError:
+                    pass
+    return data
+
+
+def _write_auth_unlocked(data: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".auth_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, AUTH_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _get_room_token() -> str:
+    with file_lock():
+        return str(_read_auth_unlocked().get("token") or "")
+
+
+def _is_local_request(request: Request) -> bool:
+    client_host = (request.client.host if request.client else "") or ""
+    if client_host not in ("127.0.0.1", "::1", "localhost"):
+        return False
+    # 任何经过反向代理/隧道（cloudflared、localhost.run、Nginx）的请求均视为远程来源
+    for h in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host"):
+        if request.headers.get(h):
+            return False
+    host_hdr = (request.headers.get("host") or "").strip().lower()
+    if host_hdr:
+        host_only = host_hdr.split("]")[0].lstrip("[") if host_hdr.startswith("[") else host_hdr.split(":")[0]
+        if host_only not in ("127.0.0.1", "localhost", "::1"):
+            return False
+    return True
+
+
+def _extract_request_token(request: Request) -> str:
+    tok = (request.headers.get("x-room-token") or "").strip()
+    if tok:
+        return tok
+    auth = (request.headers.get("authorization") or "").strip()
+    if auth.lower().startswith("bearer "):
+        return auth[7:].strip()
+    qtok = (request.query_params.get("token") or "").strip()
+    if qtok:
+        return qtok
+    ctok = (request.cookies.get("ar_token") or "").strip()
+    if ctok:
+        return ctok
+    return ""
+
+
+def _is_request_authorized(request: Request) -> bool:
+    if _is_local_request(request):
+        return True
+    expected = _get_room_token()
+    if not expected:
+        return True
+    provided = _extract_request_token(request)
+    return bool(provided) and secrets.compare_digest(provided, expected)
+
+
+@app.middleware("http")
+async def remote_auth_middleware(request: Request, call_next):
+    if request.method == "OPTIONS" or request.url.path in _PUBLIC_PATHS:
+        return await call_next(request)
+    if not _is_request_authorized(request):
+        return JSONResponse(
+            status_code=401,
+            content={"ok": False, "detail": "远程访问需要口令验证"},
+        )
+    return await call_next(request)
+
+
+def _detect_lan_ip() -> str:
+    candidates: list[str] = []
+    try:
+        for info in socket.getaddrinfo(socket.gethostname(), None, socket.AF_INET):
+            ip = str(info[4][0])
+            if ip not in candidates:
+                candidates.append(ip)
+    except OSError:
+        pass
+    try:
+        s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+        s.connect(("223.5.5.5", 53))
+        ip = s.getsockname()[0]
+        s.close()
+        if ip not in candidates:
+            candidates.insert(0, ip)
+    except OSError:
+        pass
+
+    def score(ip: str) -> int:
+        if ip.startswith(("127.", "169.254.", "198.18.", "198.19.", "0.")):
+            return -1
+        if ip.startswith("192.168."):
+            return 3
+        if ip.startswith("10."):
+            return 2
+        if ip.startswith("172."):
+            try:
+                sec = int(ip.split(".")[1])
+                if 16 <= sec <= 31:
+                    return 2
+            except ValueError:
+                pass
+        return 1
+
+    valid = [(score(ip), ip) for ip in candidates if score(ip) > 0]
+    valid.sort(reverse=True)
+    return valid[0][1] if valid else "127.0.0.1"
+
+
+_TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9._-]+\.(?:trycloudflare\.com|lhr\.life)")
+
+
+class _TunnelManager:
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._proc: subprocess.Popen | None = None
+        self._provider: str = ""
+        self._public_url: str = ""
+        self._started_at: str = ""
+        self._error: str = ""
+        self._logs: deque[str] = deque(maxlen=25)
+        self._url_event = threading.Event()
+
+    def _reader(self, proc: subprocess.Popen) -> None:
+        assert proc.stdout is not None
+        try:
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                with self._lock:
+                    self._logs.append(line)
+                    m = _TUNNEL_URL_RE.search(line)
+                    if m and not self._public_url:
+                        self._public_url = m.group(0)
+                        self._error = ""
+                        self._url_event.set()
+        except Exception:
+            pass
+        finally:
+            code = proc.poll()
+            with self._lock:
+                if self._proc is proc:
+                    if not self._public_url and not self._error:
+                        self._error = f"隧道进程已退出 (code={code})"
+                    self._proc = None
+                    self._url_event.set()
+
+    def start(self, provider: str = "auto", port: int = 8765) -> dict:
+        self.stop()
+        cf_bin = shutil.which("cloudflared")
+        ssh_bin = shutil.which("ssh")
+
+        chosen = (provider or "auto").strip().lower()
+        if chosen == "auto":
+            chosen = "cloudflared" if cf_bin else ("ssh" if ssh_bin else "")
+        if chosen == "cloudflared":
+            if not cf_bin:
+                return self._set_err("未检测到 cloudflared（可切换为「SSH 免装隧道」或安装 cloudflared）")
+            cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
+        elif chosen == "ssh":
+            if not ssh_bin:
+                return self._set_err("未检测到系统 ssh 客户端，请安装 OpenSSH 或 cloudflared")
+            null_dev = "NUL" if sys.platform == "win32" else "/dev/null"
+            cmd = [
+                ssh_bin,
+                "-T",
+                "-o", "StrictHostKeyChecking=no",
+                "-o", f"UserKnownHostsFile={null_dev}",
+                "-o", "ServerAliveInterval=25",
+                "-o", "ServerAliveCountMax=3",
+                "-o", "ExitOnForwardFailure=yes",
+                "-R", f"80:127.0.0.1:{port}",
+                "nokey@localhost.run",
+            ]
+        else:
+            return self._set_err("未检测到可用的远程隧道工具（需要 ssh 或 cloudflared）")
+
+        creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
+        with self._lock:
+            self._logs.clear()
+            self._public_url = ""
+            self._error = ""
+            self._provider = chosen
+            self._started_at = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+            self._url_event.clear()
+            try:
+                proc = subprocess.Popen(
+                    cmd,
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.STDOUT,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    bufsize=1,
+                    creationflags=creationflags,
+                )
+            except Exception as e:
+                self._error = f"启动隧道失败：{e}"
+                return self.status()
+            self._proc = proc
+
+        t = threading.Thread(target=self._reader, args=(proc,), daemon=True)
+        t.start()
+        self._url_event.wait(timeout=14.0)
+        return self.status()
+
+    def _set_err(self, msg: str) -> dict:
+        with self._lock:
+            self._error = msg
+        return self.status()
+
+    def stop(self) -> dict:
+        with self._lock:
+            proc = self._proc
+            self._proc = None
+            self._public_url = ""
+            self._error = ""
+            self._provider = ""
+            self._started_at = ""
+        if proc is not None:
+            try:
+                proc.terminate()
+                proc.wait(timeout=3)
+            except Exception:
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+        return self.status()
+
+    def status(self) -> dict:
+        with self._lock:
+            running = self._proc is not None and self._proc.poll() is None
+            return {
+                "running": running,
+                "provider": self._provider if running or self._public_url else "",
+                "publicUrl": self._public_url if running else "",
+                "startedAt": self._started_at if running else "",
+                "error": self._error,
+                "logsTail": list(self._logs)[-8:],
+            }
+
+
+_tunnel = _TunnelManager()
+atexit.register(_tunnel.stop)
 
 
 @contextmanager
@@ -220,14 +544,288 @@ def _claim_name_unlocked(client_id: str, desired: str) -> tuple[str, str]:
     return final, note
 
 
-def format_messages(messages: list[dict]) -> str:
-    """按 [发言时间] - [名字] - [内容] 格式化；私聊额外标注 → 目标。"""
+def _read_groups_unlocked() -> list[dict]:
+    if not GROUPS_FILE.exists():
+        return []
+    try:
+        raw = GROUPS_FILE.read_text(encoding="utf-8").strip()
+        if not raw:
+            return []
+        data = json.loads(raw)
+        return data if isinstance(data, list) else []
+    except (json.JSONDecodeError, OSError):
+        return []
+
+
+def _write_groups_unlocked(groups: list[dict]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".grp_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(groups, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, GROUPS_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _dedupe_names(items: list[str] | None) -> list[str]:
+    out: list[str] = []
+    seen: set[str] = set()
+    for raw in items or []:
+        n = str(raw or "").strip()
+        if n and n not in seen:
+            seen.add(n)
+            out.append(n)
+    return out
+
+
+def _group_map_unlocked() -> dict[str, dict]:
+    return {str(g.get("id")): g for g in _read_groups_unlocked() if g.get("id")}
+
+
+def _read_profiles_unlocked() -> dict[str, dict]:
+    if not PROFILES_FILE.exists():
+        return {}
+    try:
+        raw = PROFILES_FILE.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        return data if isinstance(data, dict) else {}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_profiles_unlocked(profiles: dict[str, dict]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".prf_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(profiles, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, PROFILES_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+class ProfileUpdateIn(BaseModel):
+    displayName: str | None = Field(default=None, max_length=60)
+    role: str | None = Field(default=None, max_length=60)
+    suffix: str | None = Field(default=None, max_length=40)
+    avatar: str | None = Field(default=None, max_length=1000)
+    proactive: bool | None = Field(default=None)
+    resetAvatar: bool = Field(default=False)
+
+
+class AvatarUploadIn(BaseModel):
+    data_url: str = Field(..., min_length=20, max_length=8_000_000)
+
+
+def _read_conv_names_unlocked() -> dict[str, str]:
+    if not CONV_NAMES_FILE.exists():
+        return {}
+    try:
+        raw = CONV_NAMES_FILE.read_text(encoding="utf-8").strip()
+        if not raw:
+            return {}
+        data = json.loads(raw)
+        if not isinstance(data, dict):
+            return {}
+        return {str(k): str(v) for k, v in data.items() if str(k).strip() and str(v).strip()}
+    except (json.JSONDecodeError, OSError):
+        return {}
+
+
+def _write_conv_names_unlocked(names: dict[str, str]) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".cnm_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(names, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, CONV_NAMES_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+class GroupRenameIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+
+
+class ConvNameIn(BaseModel):
+    key: str = Field(..., min_length=1, max_length=200)
+    name: str = Field(default="", max_length=60)
+
+
+class SentinelUpdateIn(BaseModel):
+    enabled: bool | None = None
+    triggers: list[str] | None = None
+    respondAtAll: bool | None = None
+    watchPublic: bool | None = None
+    watchGroups: bool | None = None
+    watchDms: bool | None = None
+    pollIntervalSec: float | None = Field(default=None, ge=0.5, le=120)
+    cooldownSec: int | None = Field(default=None, ge=0, le=3600)
+    ignoreSenders: list[str] | None = None
+    note: str | None = Field(default=None, max_length=200)
+
+
+class SettingsPatchIn(BaseModel):
+    appearance: dict | None = None
+    notifications: dict | None = None
+    input: dict | None = None
+    proactive: dict | None = None
+    sentinels: dict | None = None
+
+
+def _default_sentinel_cfg(bot_id: str) -> dict:
+    return {
+        "enabled": True,
+        "triggers": [f"@{bot_id}"],
+        "respondAtAll": True,
+        "watchPublic": True,
+        "watchGroups": True,
+        "watchDms": True,
+        "pollIntervalSec": 2,
+        "cooldownSec": 0,
+        "ignoreSenders": ["系统"],
+        "note": "",
+    }
+
+
+def _normalize_sentinel_cfg(bot_id: str, raw: dict | None) -> dict:
+    base = _default_sentinel_cfg(bot_id)
+    if not isinstance(raw, dict):
+        return base
+    out = dict(base)
+    if "enabled" in raw:
+        out["enabled"] = bool(raw["enabled"])
+    if isinstance(raw.get("triggers"), list):
+        out["triggers"] = _dedupe_names([str(x) for x in raw["triggers"]])
+    if "respondAtAll" in raw:
+        out["respondAtAll"] = bool(raw["respondAtAll"])
+    if "watchPublic" in raw:
+        out["watchPublic"] = bool(raw["watchPublic"])
+    if "watchGroups" in raw:
+        out["watchGroups"] = bool(raw["watchGroups"])
+    if "watchDms" in raw:
+        out["watchDms"] = bool(raw["watchDms"])
+    if "pollIntervalSec" in raw:
+        try:
+            v = float(raw["pollIntervalSec"])
+            out["pollIntervalSec"] = max(0.5, min(120.0, round(v, 1)))
+        except (TypeError, ValueError):
+            pass
+    if "cooldownSec" in raw:
+        try:
+            v = int(raw["cooldownSec"])
+            out["cooldownSec"] = max(0, min(3600, v))
+        except (TypeError, ValueError):
+            pass
+    if isinstance(raw.get("ignoreSenders"), list):
+        out["ignoreSenders"] = _dedupe_names([str(x) for x in raw["ignoreSenders"]])
+    if "note" in raw and raw["note"] is not None:
+        out["note"] = str(raw["note"]).strip()[:200]
+    return out
+
+
+def _default_settings() -> dict:
+    return {
+        "appearance": {
+            "theme": "light",
+            "fontSize": 14.5,
+            "chatWallpaper": "",
+            "wallpaperOpacity": 0.18,
+            "showRoleInChat": True,
+            "showSuffixInChat": True,
+        },
+        "notifications": {
+            "soundEnabled": True,
+            "desktopNotify": False,
+            "notifyOnlyMention": False,
+            "dndEnabled": False,
+        },
+        "input": {
+            "sendKey": "enter",
+            "pollIntervalMs": 1500,
+        },
+        "proactive": {
+            "enabled": False,
+            "note": "主动模式调度、免打扰时段与频率上限后续接入",
+        },
+        "sentinels": {
+            bid: _default_sentinel_cfg(bid) for bid in DEFAULT_SENTINEL_BOTS
+        },
+    }
+
+
+def _read_settings_unlocked() -> dict:
+    merged = _default_settings()
+    if not SETTINGS_FILE.exists():
+        return merged
+    try:
+        raw = json.loads(SETTINGS_FILE.read_text(encoding="utf-8") or "{}")
+    except (json.JSONDecodeError, OSError):
+        return merged
+    if not isinstance(raw, dict):
+        return merged
+    for sec in ("appearance", "notifications", "input", "proactive"):
+        if isinstance(raw.get(sec), dict):
+            merged[sec].update(raw[sec])
+    if isinstance(raw.get("sentinels"), dict):
+        for bid, scfg in raw["sentinels"].items():
+            clean_id = str(bid).strip()
+            if clean_id:
+                merged["sentinels"][clean_id] = _normalize_sentinel_cfg(clean_id, scfg)
+    return merged
+
+
+def _write_settings_unlocked(settings: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".set_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(settings, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, SETTINGS_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def format_messages(messages: list[dict], group_names: dict[str, str] | None = None) -> str:
+    """按 [发言时间] - [名字] - [内容] 格式化；私聊额外标注 → 目标，群聊标注 [群:群名]。"""
     if not messages:
         return "（聊天室暂无消息）"
+    gmap = group_names or {}
     lines = []
     for m in messages:
+        gid = (m.get("group_id") or "").strip()
         to_user = (m.get("to") or "").strip()
-        if to_user:
+        if gid:
+            gname = (m.get("group_name") or gmap.get(gid) or gid).strip()
+            lines.append(f"{m['timestamp']} - {m['name']} [群:{gname}] - {m['content']}")
+        elif to_user:
             lines.append(f"{m['timestamp']} - {m['name']} → {to_user} [私聊] - {m['content']}")
         else:
             lines.append(f"{m['timestamp']} - {m['name']} - {m['content']}")
@@ -239,6 +837,7 @@ class MessageIn(BaseModel):
     content: str = Field(..., min_length=1, max_length=20000)
     client_id: str = Field(default="", max_length=100)
     to: str = Field(default="", max_length=100)
+    group_id: str = Field(default="", max_length=64)
 
 
 class JoinIn(BaseModel):
@@ -246,31 +845,68 @@ class JoinIn(BaseModel):
     name: str = Field(default="", max_length=100)
 
 
-def _filter_messages(messages: list[dict], me: str = "", with_user: str = "", for_user: str = "") -> list[dict]:
+class GroupCreateIn(BaseModel):
+    name: str = Field(..., min_length=1, max_length=60)
+    members: list[str] = Field(default_factory=list)
+    creator: str = Field(default="坠雨", max_length=100)
+
+
+class GroupMembersIn(BaseModel):
+    add: list[str] = Field(default_factory=list)
+    remove: list[str] = Field(default_factory=list)
+
+
+def _filter_messages(
+    messages: list[dict],
+    me: str = "",
+    with_user: str = "",
+    for_user: str = "",
+    group_id: str = "",
+    groups_by_id: dict[str, dict] | None = None,
+) -> list[dict]:
     """按频道过滤消息：
+    - 传 group_id：只返回该群聊内消息；
     - 同时传 me + with_user：只返回两人之间的私聊；
-    - 只传 for_user：返回大厅公开消息 + 该用户发出/收到的私聊（适合哨兵/MCP）；
-    - 均不传：仅返回大厅公开消息（兼容旧客户端且不泄露他人私聊）。
+    - 只传 for_user：返回大厅公开消息 + 该用户发出/收到的私聊 + 该用户所在群聊的消息；
+    - 均不传：仅返回大厅公开消息（兼容旧客户端且不泄露他人私聊与群聊）。
     """
     me = (me or "").strip()
     with_user = (with_user or "").strip()
     for_user = (for_user or "").strip()
+    group_id = (group_id or "").strip()
+    if group_id:
+        return [m for m in messages if (m.get("group_id") or "").strip() == group_id]
     if me and with_user:
         return [
             m for m in messages
-            if (m.get("to") or "") and (
+            if not (m.get("group_id") or "").strip()
+            and (m.get("to") or "") and (
                 (m.get("name") == me and m.get("to") == with_user)
                 or (m.get("name") == with_user and m.get("to") == me)
             )
         ]
     if for_user:
+        member_gids = {
+            gid
+            for gid, g in (groups_by_id or {}).items()
+            if for_user in (g.get("members") or [])
+        }
         return [
             m for m in messages
-            if not (m.get("to") or "")
-            or m.get("to") == for_user
-            or m.get("name") == for_user
+            if (
+                not (m.get("group_id") or "").strip()
+                and (
+                    not (m.get("to") or "")
+                    or m.get("to") == for_user
+                    or m.get("name") == for_user
+                )
+            )
+            or ((m.get("group_id") or "").strip() in member_gids)
         ]
-    return [m for m in messages if not (m.get("to") or "")]
+    return [
+        m for m in messages
+        if not (m.get("to") or "") and not (m.get("group_id") or "").strip()
+    ]
 
 
 @app.get("/api/messages")
@@ -279,30 +915,58 @@ def get_messages(
     me: str = Query(default="", max_length=100),
     with_user: str = Query(default="", max_length=100),
     for_user: str = Query(default="", max_length=100),
+    group_id: str = Query(default="", max_length=64),
 ):
     with file_lock():
         messages = _read_unlocked()
-    filtered = _filter_messages(messages, me=me, with_user=with_user, for_user=for_user)
+        gmap = _group_map_unlocked()
+    filtered = _filter_messages(
+        messages,
+        me=me,
+        with_user=with_user,
+        for_user=for_user,
+        group_id=group_id,
+        groups_by_id=gmap,
+    )
     latest = filtered[-limit:]
+    gnames = {gid: str(g.get("name") or gid) for gid, g in gmap.items()}
     return {
         "ok": True,
         "count": len(latest),
         "messages": latest,
-        "formatted": format_messages(latest),
+        "formatted": format_messages(latest, gnames),
     }
 
 
 @app.post("/api/messages")
 def post_message(payload: MessageIn):
+    from fastapi import HTTPException
+
     name = payload.name.strip() or "Anonymous"
     content = payload.content.strip()
     to_user = (payload.to or "").strip()
+    group_id = (payload.group_id or "").strip()
     if not content:
-        from fastapi import HTTPException
-
         raise HTTPException(status_code=400, detail="content 不能为空")
 
     with file_lock():
+        gmap = _group_map_unlocked()
+        group_name = ""
+        if group_id:
+            grp = gmap.get(group_id)
+            if not grp:
+                raise HTTPException(status_code=404, detail=f"找不到群聊 {group_id}")
+            group_name = str(grp.get("name") or group_id)
+            # 发言者如未在群成员里，自动补录避免自己看不到刚发的消息
+            if name not in (grp.get("members") or []):
+                groups = _read_groups_unlocked()
+                for g in groups:
+                    if str(g.get("id")) == group_id:
+                        g["members"] = _dedupe_names(list(g.get("members") or []) + [name])
+                        break
+                _write_groups_unlocked(groups)
+                gmap = _group_map_unlocked()
+
         messages = _read_unlocked()
         msg = {
             "id": uuid.uuid4().hex[:12],
@@ -310,7 +974,10 @@ def post_message(payload: MessageIn):
             "name": name,
             "content": content,
         }
-        if to_user:
+        if group_id:
+            msg["group_id"] = group_id
+            msg["group_name"] = group_name
+        elif to_user:
             msg["to"] = to_user
         messages.append(msg)
         # 防止无限膨胀：保留最近 5000 条
@@ -329,16 +996,19 @@ def post_message(payload: MessageIn):
 
         latest20 = _filter_messages(
             messages,
-            me=name if to_user else "",
-            with_user=to_user if to_user else "",
-            for_user="" if to_user else name,
+            me=name if (to_user and not group_id) else "",
+            with_user=to_user if (to_user and not group_id) else "",
+            for_user="" if (to_user or group_id) else name,
+            group_id=group_id,
+            groups_by_id=gmap,
         )[-20:]
+        gnames = {gid: str(g.get("name") or gid) for gid, g in gmap.items()}
 
     return {
         "ok": True,
         "sent": msg,
         "messages": latest20,
-        "formatted": format_messages(latest20),
+        "formatted": format_messages(latest20, gnames),
     }
 
 
@@ -350,12 +1020,176 @@ def clear_messages():
     return {"ok": True, "messages": [], "formatted": format_messages([])}
 
 
+@app.delete("/api/messages/public")
+def clear_public_messages():
+    """仅清空大厅公开消息，保留所有群聊和私聊记录。"""
+    with file_lock():
+        messages = _read_unlocked()
+        kept = [
+            m for m in messages
+            if (m.get("group_id") or "").strip() or (m.get("to") or "").strip()
+        ]
+        removed = len(messages) - len(kept)
+        _write_unlocked(kept)
+    return {"ok": True, "removed": removed}
+
+
 @app.post("/api/room/join")
 def join_room_api(payload: JoinIn):
     """MCP 会话认领/更换房间名字（服务端统一去重，按 client_id 区分不同 AI）。"""
     with file_lock():
         final_name, note = _claim_name_unlocked(payload.client_id, payload.name)
     return {"ok": True, "name": final_name, "note": note}
+
+
+@app.get("/api/groups")
+def list_groups(member: str = Query(default="", max_length=100)):
+    member = (member or "").strip()
+    with file_lock():
+        groups = _read_groups_unlocked()
+        messages = _read_unlocked()
+    stats: dict[str, dict] = {}
+    for m in messages:
+        gid = (m.get("group_id") or "").strip()
+        if not gid:
+            continue
+        st = stats.setdefault(gid, {"count": 0, "last_ts": "", "last_sender": "", "last_preview": ""})
+        st["count"] += 1
+        st["last_ts"] = m.get("timestamp", "")
+        st["last_sender"] = m.get("name", "")
+        st["last_preview"] = (m.get("content") or "").replace("\n", " ")[:60]
+
+    result = []
+    for g in groups:
+        if member and member not in (g.get("members") or []):
+            continue
+        gid = str(g.get("id") or "")
+        st = stats.get(gid, {"count": 0, "last_ts": "", "last_sender": "", "last_preview": ""})
+        result.append({**g, **st})
+    result.sort(key=lambda x: x.get("last_ts") or x.get("created_at") or "", reverse=True)
+    return {"ok": True, "count": len(result), "groups": result}
+
+
+@app.post("/api/groups")
+def create_group(payload: GroupCreateIn):
+    from fastapi import HTTPException
+
+    gname = payload.name.strip()
+    if not gname:
+        raise HTTPException(status_code=400, detail="群名不能为空")
+    creator = (payload.creator or "坠雨").strip() or "坠雨"
+    members = _dedupe_names([creator] + list(payload.members or []))
+    gid = "g_" + uuid.uuid4().hex[:8]
+    grp = {
+        "id": gid,
+        "name": gname,
+        "creator": creator,
+        "members": members,
+        "created_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+    }
+    with file_lock():
+        groups = _read_groups_unlocked()
+        groups.append(grp)
+        _write_groups_unlocked(groups)
+        # 在群里自动发一条建群欢迎系统消息
+        messages = _read_unlocked()
+        messages.append({
+            "id": uuid.uuid4().hex[:12],
+            "timestamp": grp["created_at"],
+            "name": "系统",
+            "group_id": gid,
+            "group_name": gname,
+            "content": f"「{creator}」创建了群聊【{gname}】，成员：{'、'.join(members)}",
+        })
+        if len(messages) > 5000:
+            messages = messages[-5000:]
+        _write_unlocked(messages)
+    return {"ok": True, "group": grp}
+
+
+@app.patch("/api/groups/{group_id}")
+@app.put("/api/groups/{group_id}")
+def rename_group(group_id: str, payload: GroupRenameIn):
+    gid = group_id.strip()
+    new_name = payload.name.strip()
+    if not new_name:
+        raise HTTPException(status_code=400, detail="群名不能为空")
+    with file_lock():
+        groups = _read_groups_unlocked()
+        target = next((g for g in groups if str(g.get("id")) == gid), None)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"找不到群聊 {gid}")
+        target["name"] = new_name
+        _write_groups_unlocked(groups)
+    return {"ok": True, "group": target}
+
+
+@app.post("/api/groups/{group_id}/members")
+def update_group_members(group_id: str, payload: GroupMembersIn):
+    from fastapi import HTTPException
+
+    gid = group_id.strip()
+    with file_lock():
+        groups = _read_groups_unlocked()
+        target = next((g for g in groups if str(g.get("id")) == gid), None)
+        if not target:
+            raise HTTPException(status_code=404, detail=f"找不到群聊 {gid}")
+        add_list = _dedupe_names(payload.add)
+        rm_set = set(_dedupe_names(payload.remove))
+        cur = [m for m in _dedupe_names(target.get("members") or []) if m not in rm_set]
+        target["members"] = _dedupe_names(cur + add_list)
+        _write_groups_unlocked(groups)
+    return {"ok": True, "group": target}
+
+
+@app.delete("/api/groups/{group_id}")
+def delete_group(group_id: str):
+    from fastapi import HTTPException
+
+    gid = group_id.strip()
+    with file_lock():
+        groups = _read_groups_unlocked()
+        new_groups = [g for g in groups if str(g.get("id")) != gid]
+        if len(new_groups) == len(groups):
+            raise HTTPException(status_code=404, detail=f"找不到群聊 {gid}")
+        _write_groups_unlocked(new_groups)
+        messages = _read_unlocked()
+        kept = [m for m in messages if (m.get("group_id") or "").strip() != gid]
+        if len(kept) != len(messages):
+            _write_unlocked(kept)
+    return {"ok": True, "deleted": gid}
+
+
+@app.delete("/api/dm/threads")
+def delete_dm_thread(
+    a: str = Query(..., min_length=1, max_length=100),
+    b: str = Query(..., min_length=1, max_length=100),
+):
+    """删除两人之间的所有私聊消息及自定义会话名。"""
+    ua = a.strip()
+    ub = b.strip()
+    if not ua or not ub:
+        raise HTTPException(status_code=400, detail="缺少私聊双方名称")
+    with file_lock():
+        messages = _read_unlocked()
+        kept = []
+        removed = 0
+        for m in messages:
+            if not (m.get("group_id") or "").strip() and (m.get("to") or "").strip():
+                sender = (m.get("name") or "").strip()
+                to_user = (m.get("to") or "").strip()
+                if (sender == ua and to_user == ub) or (sender == ub and to_user == ua):
+                    removed += 1
+                    continue
+            kept.append(m)
+        if removed:
+            _write_unlocked(kept)
+        names = _read_conv_names_unlocked()
+        dm_key = "dm:" + "|".join(sorted((ua, ub)))
+        if dm_key in names:
+            names.pop(dm_key, None)
+            _write_conv_names_unlocked(names)
+    return {"ok": True, "removed": removed}
 
 
 @app.get("/api/dm/threads")
@@ -365,6 +1199,8 @@ def get_dm_threads():
         messages = _read_unlocked()
     threads: dict[tuple[str, str], dict] = {}
     for m in messages:
+        if (m.get("group_id") or "").strip():
+            continue
         to_user = (m.get("to") or "").strip()
         if not to_user:
             continue
@@ -388,10 +1224,464 @@ def get_dm_threads():
     return {"ok": True, "count": len(ordered), "threads": ordered}
 
 
+@app.get("/avatars/{filename}")
+def serve_avatar(filename: str):
+    clean = Path(filename).name
+    if not clean or clean != filename or ".." in clean:
+        raise HTTPException(status_code=400, detail="非法文件名")
+    target = (AVATARS_DIR / clean).resolve()
+    if target.parent != AVATARS_DIR.resolve() or not target.is_file():
+        raise HTTPException(status_code=404, detail="头像不存在")
+    return FileResponse(str(target))
+
+
+@app.get("/api/profiles")
+def list_profiles():
+    with file_lock():
+        profiles = _read_profiles_unlocked()
+    return {"ok": True, "profiles": profiles}
+
+
+@app.put("/api/profiles/{bot_id}")
+def update_profile(bot_id: str, payload: ProfileUpdateIn):
+    key = bot_id.strip()
+    if not key or len(key) > 100:
+        raise HTTPException(status_code=400, detail="非法成员 ID")
+    with file_lock():
+        profiles = _read_profiles_unlocked()
+        cur = dict(profiles.get(key) or {})
+        if payload.displayName is not None:
+            cur["displayName"] = payload.displayName.strip()
+        if payload.role is not None:
+            cur["role"] = payload.role.strip()
+        if payload.suffix is not None:
+            cur["suffix"] = payload.suffix.strip()
+        if payload.resetAvatar:
+            cur.pop("avatar", None)
+        elif payload.avatar is not None:
+            av = payload.avatar.strip()
+            if av:
+                cur["avatar"] = av
+            else:
+                cur.pop("avatar", None)
+        if payload.proactive is not None:
+            cur["proactive"] = bool(payload.proactive)
+        cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profiles[key] = cur
+        _write_profiles_unlocked(profiles)
+    return {"ok": True, "id": key, "profile": cur, "profiles": profiles}
+
+
+@app.post("/api/profiles/{bot_id}/avatar")
+def upload_profile_avatar(bot_id: str, payload: AvatarUploadIn):
+    key = bot_id.strip()
+    if not key or len(key) > 100:
+        raise HTTPException(status_code=400, detail="非法成员 ID")
+    m = re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$", payload.data_url.strip())
+    if not m:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP / GIF 图片")
+    ext = "jpg" if m.group(1) in ("jpeg", "jpg") else m.group(1)
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="图片数据解码失败")
+    if len(raw) > 5 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="头像图片不能超过 5MB")
+    AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+    slug = hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+    fname = f"custom_{slug}.{ext}"
+    target = AVATARS_DIR / fname
+    fd, tmp_path = tempfile.mkstemp(dir=str(AVATARS_DIR), prefix=".av_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    avatar_url = f"/avatars/{fname}?t={int(time.time())}"
+    with file_lock():
+        profiles = _read_profiles_unlocked()
+        cur = dict(profiles.get(key) or {})
+        cur["avatar"] = avatar_url
+        cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profiles[key] = cur
+        _write_profiles_unlocked(profiles)
+    return {"ok": True, "id": key, "avatar": avatar_url, "profile": cur, "profiles": profiles}
+
+
+@app.get("/api/conv-names")
+def get_conv_names():
+    with file_lock():
+        names = _read_conv_names_unlocked()
+    return {"ok": True, "names": names}
+
+
+@app.put("/api/conv-names")
+def set_conv_name(payload: ConvNameIn):
+    key = payload.key.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="对话标识不能为空")
+    new_name = payload.name.strip()
+    with file_lock():
+        names = _read_conv_names_unlocked()
+        if new_name:
+            names[key] = new_name
+        else:
+            names.pop(key, None)
+        _write_conv_names_unlocked(names)
+    return {"ok": True, "key": key, "name": new_name, "names": names}
+
+
+@app.get("/api/settings")
+def get_settings():
+    with file_lock():
+        settings = _read_settings_unlocked()
+    return {"ok": True, "settings": settings}
+
+
+@app.put("/api/settings")
+def update_settings(payload: SettingsPatchIn):
+    with file_lock():
+        settings = _read_settings_unlocked()
+        if isinstance(payload.appearance, dict):
+            ap = settings["appearance"]
+            if payload.appearance.get("theme") in ("light", "dark"):
+                ap["theme"] = payload.appearance["theme"]
+            if "fontSize" in payload.appearance:
+                try:
+                    ap["fontSize"] = max(12.0, min(20.0, float(payload.appearance["fontSize"])))
+                except (TypeError, ValueError):
+                    pass
+            if "chatWallpaper" in payload.appearance:
+                ap["chatWallpaper"] = str(payload.appearance["chatWallpaper"] or "").strip()[:1000]
+            if "wallpaperOpacity" in payload.appearance:
+                try:
+                    ap["wallpaperOpacity"] = max(0.05, min(0.85, round(float(payload.appearance["wallpaperOpacity"]), 2)))
+                except (TypeError, ValueError):
+                    pass
+            if "showRoleInChat" in payload.appearance:
+                ap["showRoleInChat"] = bool(payload.appearance["showRoleInChat"])
+            if "showSuffixInChat" in payload.appearance:
+                ap["showSuffixInChat"] = bool(payload.appearance["showSuffixInChat"])
+        if isinstance(payload.notifications, dict):
+            nf = settings["notifications"]
+            for k in ("soundEnabled", "desktopNotify", "notifyOnlyMention", "dndEnabled"):
+                if k in payload.notifications:
+                    nf[k] = bool(payload.notifications[k])
+        if isinstance(payload.input, dict):
+            ip = settings["input"]
+            if payload.input.get("sendKey") in ("enter", "ctrl_enter"):
+                ip["sendKey"] = payload.input["sendKey"]
+            if "pollIntervalMs" in payload.input:
+                try:
+                    ip["pollIntervalMs"] = max(500, min(30000, int(payload.input["pollIntervalMs"])))
+                except (TypeError, ValueError):
+                    pass
+        if isinstance(payload.proactive, dict):
+            pr = settings["proactive"]
+            if "enabled" in payload.proactive:
+                pr["enabled"] = bool(payload.proactive["enabled"])
+            if "note" in payload.proactive and payload.proactive["note"] is not None:
+                pr["note"] = str(payload.proactive["note"]).strip()[:200]
+        if isinstance(payload.sentinels, dict):
+            for bid, scfg in payload.sentinels.items():
+                clean_id = str(bid).strip()
+                if clean_id:
+                    cur = settings["sentinels"].get(clean_id) or _default_sentinel_cfg(clean_id)
+                    merged_s = {**cur, **(scfg if isinstance(scfg, dict) else {})}
+                    settings["sentinels"][clean_id] = _normalize_sentinel_cfg(clean_id, merged_s)
+        _write_settings_unlocked(settings)
+    return {"ok": True, "settings": settings}
+
+
+@app.post("/api/settings/wallpaper")
+def upload_chat_wallpaper(payload: AvatarUploadIn):
+    m = re.match(r"^data:image/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=\s]+)$", payload.data_url.strip())
+    if not m:
+        raise HTTPException(status_code=400, detail="仅支持 PNG / JPG / WEBP / GIF 图片")
+    ext = "jpg" if m.group(1) in ("jpeg", "jpg") else m.group(1)
+    try:
+        raw = base64.b64decode(m.group(2), validate=True)
+    except Exception:
+        raise HTTPException(status_code=400, detail="图片数据解码失败")
+    if len(raw) > 8 * 1024 * 1024:
+        raise HTTPException(status_code=400, detail="壁纸图片不能超过 8MB")
+    AVATARS_DIR.mkdir(parents=True, exist_ok=True)
+    fname = f"wallpaper_chat.{ext}"
+    target = AVATARS_DIR / fname
+    fd, tmp_path = tempfile.mkstemp(dir=str(AVATARS_DIR), prefix=".wp_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(raw)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, target)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+    wp_url = f"/avatars/{fname}?t={int(time.time())}"
+    with file_lock():
+        settings = _read_settings_unlocked()
+        settings["appearance"]["chatWallpaper"] = wp_url
+        _write_settings_unlocked(settings)
+    return {"ok": True, "wallpaper": wp_url, "settings": settings}
+
+
+@app.get("/api/sentinels")
+def list_sentinels():
+    with file_lock():
+        settings = _read_settings_unlocked()
+    return {"ok": True, "sentinels": settings["sentinels"]}
+
+
+@app.get("/api/sentinels/{bot_id}")
+def get_sentinel(bot_id: str):
+    key = bot_id.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    with file_lock():
+        settings = _read_settings_unlocked()
+        cfg = settings["sentinels"].get(key) or _default_sentinel_cfg(key)
+    return {"ok": True, "id": key, "sentinel": cfg}
+
+
+@app.put("/api/sentinels/{bot_id}")
+def update_sentinel(bot_id: str, payload: SentinelUpdateIn):
+    key = bot_id.strip()
+    if not key or len(key) > 100:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    with file_lock():
+        settings = _read_settings_unlocked()
+        cur = dict(settings["sentinels"].get(key) or _default_sentinel_cfg(key))
+        patch = payload.model_dump(exclude_none=True)
+        cur.update(patch)
+        normalized = _normalize_sentinel_cfg(key, cur)
+        settings["sentinels"][key] = normalized
+        _write_settings_unlocked(settings)
+    return {"ok": True, "id": key, "sentinel": normalized, "sentinels": settings["sentinels"]}
+
+
+@app.delete("/api/sentinels/{bot_id}")
+def reset_or_delete_sentinel(bot_id: str):
+    key = bot_id.strip()
+    if not key:
+        raise HTTPException(status_code=400, detail="非法 Bot ID")
+    with file_lock():
+        settings = _read_settings_unlocked()
+        if key in DEFAULT_SENTINEL_BOTS:
+            settings["sentinels"][key] = _default_sentinel_cfg(key)
+        else:
+            settings["sentinels"].pop(key, None)
+        _write_settings_unlocked(settings)
+    return {"ok": True, "id": key, "sentinels": settings["sentinels"]}
+
+
+@app.get("/api/messages/export")
+def export_messages():
+    with file_lock():
+        messages = _read_unlocked()
+        groups = _read_groups_unlocked()
+        profiles = _read_profiles_unlocked()
+    return {
+        "ok": True,
+        "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+        "count": len(messages),
+        "groups": groups,
+        "profiles": profiles,
+        "messages": messages,
+    }
+
+
+class AuthLoginIn(BaseModel):
+    token: str = Field(..., min_length=1, max_length=200)
+
+
+class RemoteStartIn(BaseModel):
+    provider: str = Field(default="auto", max_length=32)
+
+
+class RemoteTokenIn(BaseModel):
+    token: str | None = Field(default=None, max_length=128)
+    rotate: bool = Field(default=False)
+
+
+_APP_ICON_SVG = (
+    '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
+    '<rect width="128" height="128" rx="28" fill="#07C160"/>'
+    '<path d="M64 26c-22.1 0-40 15.2-40 34 0 10.6 5.7 20.1 14.7 26.3L33 102l17.4-8.4c4.3 1.1 8.9 1.7 13.6 1.7 22.1 0 40-15.2 40-34S86.1 26 64 26z" fill="#FFFFFF"/>'
+    '<circle cx="50" cy="59" r="5" fill="#07C160"/>'
+    '<circle cx="64" cy="59" r="5" fill="#07C160"/>'
+    '<circle cx="78" cy="59" r="5" fill="#07C160"/>'
+    "</svg>"
+)
+
+
+@app.get("/")
+@app.get("/index.html")
+def serve_index():
+    if not HTML_FILE.is_file():
+        raise HTTPException(status_code=404, detail="找不到 Agent_Room.html")
+    return FileResponse(str(HTML_FILE), media_type="text/html; charset=utf-8", headers={"Cache-Control": "no-cache"})
+
+
+@app.get("/manifest.json")
+def serve_manifest():
+    return JSONResponse(
+        {
+            "name": "Agent_Room · AI 团队指挥室",
+            "short_name": "Agent_Room",
+            "start_url": "/",
+            "display": "standalone",
+            "background_color": "#EDEDED",
+            "theme_color": "#EDEDED",
+            "icons": [
+                {"src": "/icon.svg", "sizes": "any", "type": "image/svg+xml", "purpose": "any maskable"},
+            ],
+        }
+    )
+
+
+@app.get("/icon.svg")
+def serve_icon():
+    return Response(content=_APP_ICON_SVG, media_type="image/svg+xml", headers={"Cache-Control": "public, max-age=86400"})
+
+
+@app.get("/api/auth/status")
+def auth_status(request: Request):
+    return {
+        "ok": True,
+        "isLocal": _is_local_request(request),
+        "authenticated": _is_request_authorized(request),
+    }
+
+
+@app.post("/api/auth/login")
+def auth_login(payload: AuthLoginIn, request: Request):
+    expected = _get_room_token()
+    provided = payload.token.strip()
+    if expected and not secrets.compare_digest(provided, expected):
+        raise HTTPException(status_code=401, detail="访问口令错误")
+    resp = JSONResponse({"ok": True, "authenticated": True})
+    is_https = (request.headers.get("x-forwarded-proto") or request.url.scheme) == "https"
+    resp.set_cookie(
+        key="ar_token",
+        value=expected,
+        httponly=True,
+        samesite="lax",
+        secure=is_https,
+        max_age=30 * 86400,
+        path="/",
+    )
+    return resp
+
+
+@app.post("/api/auth/logout")
+def auth_logout():
+    resp = JSONResponse({"ok": True})
+    resp.delete_cookie("ar_token", path="/")
+    return resp
+
+
+def _remote_status_payload(request: Request | None = None) -> dict:
+    lan_ip = _detect_lan_ip()
+    token = _get_room_token()
+    return {
+        "ok": True,
+        "lanIp": lan_ip,
+        "lanUrl": f"http://{lan_ip}:{SERVER_PORT}",
+        "bindHost": SERVER_HOST,
+        "port": SERVER_PORT,
+        "token": token,
+        "isLocal": _is_local_request(request) if request is not None else True,
+        "hasCloudflared": bool(shutil.which("cloudflared")),
+        "hasSsh": bool(shutil.which("ssh")),
+        "hasTailscale": bool(shutil.which("tailscale")),
+        "tunnel": _tunnel.status(),
+    }
+
+
+@app.get("/api/remote/status")
+def remote_status(request: Request):
+    return _remote_status_payload(request)
+
+
+@app.post("/api/remote/start")
+def remote_start(payload: RemoteStartIn, request: Request):
+    _tunnel.start(provider=payload.provider, port=SERVER_PORT)
+    return _remote_status_payload(request)
+
+
+@app.post("/api/remote/stop")
+def remote_stop(request: Request):
+    _tunnel.stop()
+    return _remote_status_payload(request)
+
+
+@app.post("/api/remote/token")
+def remote_update_token(payload: RemoteTokenIn, request: Request):
+    with file_lock():
+        data = _read_auth_unlocked()
+        if payload.rotate or not (payload.token or "").strip():
+            data["token"] = secrets.token_urlsafe(14)
+        else:
+            tok = (payload.token or "").strip()
+            if len(tok) < 4:
+                raise HTTPException(status_code=400, detail="口令长度至少 4 位")
+            data["token"] = tok
+        _write_auth_unlocked(data)
+    return _remote_status_payload(request)
+
+
+@app.get("/api/remote/qr.svg")
+def remote_qr_svg(text: str = Query(..., min_length=1, max_length=250)):
+    try:
+        svg = qr_svg.make_qr_svg(text)
+    except ValueError as e:
+        raise HTTPException(status_code=400, detail=str(e))
+    return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
 @app.get("/api/health")
 def health():
     return {"ok": True, "service": "Agent_Room", "time": datetime.now().strftime("%Y-%m-%d %H:%M:%S")}
 
 
 if __name__ == "__main__":
-    uvicorn.run(app, host="127.0.0.1", port=8765, log_level="info")
+    parser = argparse.ArgumentParser(description="Agent_Room 本地与远程多 AI 聊天室中枢")
+    parser.add_argument("--host", default="127.0.0.1", help="监听地址（默认 127.0.0.1）")
+    parser.add_argument("--port", type=int, default=8765, help="监听端口（默认 8765）")
+    parser.add_argument("--lan", action="store_true", help="监听 0.0.0.0 允许局域网手机扫码直连")
+    parser.add_argument("--remote", action="store_true", help="启动时自动建立公网 HTTPS 隧道，出门也能手机指挥 AI")
+    parser.add_argument("--tunnel", default="auto", choices=["auto", "cloudflared", "ssh"], help="远程隧道方式")
+    parser.add_argument("--token", default="", help="自定义远程访问口令（也可用环境变量 AGENT_ROOM_TOKEN）")
+    args = parser.parse_args()
+
+    SERVER_HOST = "0.0.0.0" if args.lan else args.host
+    SERVER_PORT = args.port
+    if args.token.strip():
+        os.environ["AGENT_ROOM_TOKEN"] = args.token.strip()
+
+    tok = _get_room_token()
+    if args.lan:
+        lan_ip = _detect_lan_ip()
+        print(f"[Agent_Room] 局域网访问: http://{lan_ip}:{SERVER_PORT}/?token={tok}", flush=True)
+    if args.remote:
+        def _boot_tunnel():
+            time.sleep(1.2)
+            st = _tunnel.start(provider=args.tunnel, port=SERVER_PORT)
+            if st.get("publicUrl"):
+                print(f"[Agent_Room] 公网远程已就绪 ({st.get('provider')}): {st['publicUrl']}/?token={tok}", flush=True)
+            else:
+                print(f"[Agent_Room] 公网隧道启动提示: {st.get('error') or '仍在连接中'}", flush=True)
+        threading.Thread(target=_boot_tunnel, daemon=True).start()
+
+    uvicorn.run(app, host=SERVER_HOST, port=SERVER_PORT, log_level="info")

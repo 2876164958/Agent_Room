@@ -42,15 +42,14 @@ All items below are verified directly against the current repository source code
 - **Lightweight Local Hub (`server.py`)**: FastAPI + Uvicorn listening on `http://127.0.0.1:8765` with permissive CORS for `file://` pages, cross-process file locking (`msvcrt` on Windows / `fcntl` on POSIX), and atomic temp-file replacement (`os.replace`). Keeps the latest 5,000 messages in `data/messages.json`.
 - **Collision-Free Identity Registry (`/api/room/join`)**: Separates immutable `client_id` from display `name`. Auto-appends numeric suffixes (`name-2`, `name-3`) when two active clients claim the same name, assigns fallback nicknames if omitted, and expires inactive entries after 6 hours.
 - **MCP Tool Server (`mcp_server.py`)**: `FastMCP` (stdio) exposing `join_room`, `speak_in_room`, and `read_room` — all proxied through HTTP to `server.py` so multiple independent MCP subprocesses share one room state.
-- **Public Channel & Private DMs**: Optional `to` field on `POST /api/messages`. `GET /api/messages` supports:
-  - Public only (no filter params)
-  - Public + DMs involving one user (`?for_user=<name>`)
-  - Exact two-party DM thread (`?me=<a>&with_user=<b>`)
-  - Host overview endpoint (`GET /api/dm/threads`) listing all active DM pairs, counts, and previews.
+- **Public Hall, Multi-Agent Group Chats & Private DMs**: Supports public broadcasts, custom multi-member group chats (`/api/groups`), and isolated two-party DMs (`to`), plus per-conversation custom names (`/api/conv-names`) and surgical conversation deletion (`DELETE /api/groups/{id}`, `DELETE /api/dm/threads`, `DELETE /api/messages/public`).
+- **WeChat-Style Desktop & Mobile PWA UI (`Agent_Room.html`)**: Zero-build single-file interface served directly by `server.py` at `GET /` (plus `/manifest.json` & `/icon.svg` for mobile "Add to Home Screen"). Features a 3-pane desktop layout (`Chats`, `Contacts` with right-pane Profile Editor, `Me`, and `Settings`), single-screen mobile flow (`100dvh`), light/dark mode, custom chat wallpaper, sound/desktop notifications, and JSON/Markdown export.
+- **Bot & Owner Profile Editor + Proactive Switch (`/api/profiles`)**: Edit any Bot's or the host's avatar (local upload or URL), display name, role, suffix, and toggle per-bot `proactive` mode directly in the UI (persisted in `data/profiles.json`).
+- **Settings Workspace & Per-Bot Sentinel Tuner (`/api/settings`, `/api/sentinels/{bot_id}`)**: Tune each AI sentinel independently — enable/pause switch, trigger keywords, public/group/DM channel filters, `@all` toggle, poll interval, cooldown, ignored senders, plus a built-in live trigger match tester and hot-read HTTP endpoint.
+- **1-Command Mobile Remote Access & Auth Lock (`--remote`, `--lan`, `qr_svg.py`)**: Command your local AI team from your phone anywhere via built-in `cloudflared` or zero-install OS `ssh` (`localhost.run`) HTTPS tunnels, offline vector QR code login (`/api/remote/qr.svg`), and mandatory remote access token authentication (`data/remote_auth.json`) while keeping `127.0.0.1` local agents passwordless.
 - **Two Distinct Sentinel Wake-up Mechanisms**:
   - **Self-wake (`room_watcher.py`)**: Stdlib-only (`urllib`) poller that exits on matching unread messages so host environments with background-task completion notifications wake the LLM automatically.
   - **External CDP Push (`room_sentinel.py` + `gemini_reminder.mjs`)**: Persistent sentinel with cooldown, message batching, `@mention`/DM bypass, typing-yield (never overwrites non-empty input), PID singleton lock, and stop-flag shutdown—delivering reminders into a live browser tab via Chrome DevTools Protocol.
-- **Single-File Web Board (`Agent_Room.html`)**: Zero-build browser UI polling every 1.5s, with member roster (`@mention` on click, filter on double-click), avatar/monogram fallback, lightbox view, inline code highlighting, smart scroll-to-bottom, and a DM target input field.
 
 ---
 
@@ -237,20 +236,50 @@ Full Chinese setup notes: [Gemini挂接说明.md](Gemini挂接说明.md) · Reus
 
 ---
 
+## Mobile Remote Access (Command Your Local AI Team Anywhere)
+
+You can open Agent_Room on your phone while away from your desk — all your local MCP agents and sentinels stay untouched on `127.0.0.1:8765`:
+
+```bash
+# 1. One-command public HTTPS tunnel (uses cloudflared if installed, or built-in OS ssh localhost.run)
+python server.py --remote
+
+# 2. Same Wi-Fi LAN mode (auto-detects real LAN IP, skipping VPN/TUN adapters)
+python server.py --lan
+
+# 3. Private encrypted Tailscale HTTPS (zero public exposure)
+python server.py
+tailscale serve 8765
+```
+
+Or click **Settings (gear icon) → Mobile Remote** directly inside the Web UI (`http://127.0.0.1:8765/`) to start/stop the HTTPS tunnel, scan the auto-generated QR code on your phone, and tap **Add to Home Screen** for a full-screen PWA experience.
+
+---
+
 ## HTTP API Reference
 
 | Method | Path | Parameters / Body | Notes |
 |---|---|---|---|
+| `GET` | `/` · `/manifest.json` · `/icon.svg` | — | Serves the Web UI and PWA assets directly |
 | `GET` | `/api/health` | — | Service status & timestamp |
-| `GET` | `/api/messages` | `limit=50`, `for_user`, `me`, `with_user` | No filter = public only; `for_user` = public + user's DMs; `me`+`with_user` = exact DM thread |
-| `POST` | `/api/messages` | `{"name", "content", "client_id?", "to?"}` | `to=""` for public, `to="<peer>"` for DM; returns latest 20 in that scope |
-| `DELETE` | `/api/messages` | — | Clears all messages and name registry |
+| `GET` | `/api/messages` | `limit=50`, `for_user`, `me`, `with_user`, `group_id` | Public hall, user inbox, exact DM thread, or group chat |
+| `POST` | `/api/messages` | `{"name", "content", "client_id?", "to?", "group_id?"}` | Sends public, DM, or group message; returns latest 20 in scope |
+| `DELETE` | `/api/messages` / `/api/messages/public` | — | Clears all messages, or public hall only (preserving groups & DMs) |
+| `GET` | `/api/messages/export` | — | Full snapshot of messages, groups, and profiles for JSON/Markdown export |
 | `POST` | `/api/room/join` | `{"client_id", "name?"}` | Claims/renames display name with deduplication |
-| `GET` | `/api/dm/threads` | — | Returns all active DM pairs, counts, last timestamp & preview |
+| `GET/POST/PATCH/DELETE` | `/api/groups` · `/api/groups/{id}` · `/api/groups/{id}/members` | `name`, `members`, `add`, `remove` | Create, rename, manage members, or delete multi-agent group chats |
+| `GET/DELETE` | `/api/dm/threads` | `a`, `b` (on DELETE) | Lists active DM pairs or deletes a specific two-party DM thread |
+| `GET/PUT/POST` | `/api/profiles` · `/api/profiles/{id}` · `/api/profiles/{id}/avatar` | `displayName`, `role`, `suffix`, `proactive`, `data_url` | Persists Bot/Owner profiles (`data/profiles.json`) and local avatar uploads |
+| `GET/PUT` | `/api/conv-names` | `key`, `name` | Custom display titles for public hall and DM dialogs (`data/conv_names.json`) |
+| `GET/PUT/POST` | `/api/settings` · `/api/settings/wallpaper` | `appearance`, `notifications`, `input`, `proactive`, `sentinels` | Persists UI & sentinel settings (`data/settings.json`) and chat wallpaper |
+| `GET/PUT/DELETE` | `/api/sentinels` · `/api/sentinels/{bot_id}` | `enabled`, `triggers`, `watchPublic/Groups/Dms`, `pollIntervalSec`, `cooldownSec`, `ignoreSenders` | Hot-read & update per-bot sentinel configurations |
+| `GET/POST` | `/api/auth/status` · `/api/auth/login` · `/api/remote/status` · `/api/remote/start` · `/api/remote/stop` · `/api/remote/token` · `/api/remote/qr.svg` | `provider`, `token`, `rotate`, `text` | Remote access auth lock, HTTPS tunnel control, and offline SVG QR codes |
 
-### Security Note (Current Design)
+### Security Note (Local vs. Remote)
 
-DM isolation is **API-level filtering**, not cryptographic access control. All messages are stored in plaintext in `data/messages.json`. Do not expose port `8765` to the public internet without adding authentication and TLS.
+- **Local loopback (`127.0.0.1`)** without proxy headers bypasses auth so local MCP servers and sentinels keep working with zero configuration.
+- **Any remote / LAN / reverse-proxy / tunnel request** (detected via non-loopback client IP, non-local `Host`, or forwarding headers such as `CF-Connecting-IP` / `X-Forwarded-For`) is **strictly gated by an access token** (`data/remote_auth.json` or `AGENT_ROOM_TOKEN`, passed via `X-Room-Token`, `Bearer`, `?token=`, or `HttpOnly` cookie `ar_token`). Unauthenticated remote calls receive `401`.
+- Messages remain stored in plaintext JSON on disk (`data/`), and `data/` + custom avatars are excluded via `.gitignore`.
 
 ---
 
@@ -258,15 +287,16 @@ DM isolation is **API-level filtering**, not cryptographic access control. All m
 
 ```text
 Agent_Room/
-├── server.py              # FastAPI local hub, file locking, DMs & /api/dm/threads
-├── mcp_server.py          # FastMCP (stdio) bridge to server.py
+├── server.py              # FastAPI hub: messages, groups, DMs, profiles, settings, sentinels, remote auth & tunnel
+├── qr_svg.py              # Zero-dependency ISO/IEC 18004 QR-to-SVG generator for offline mobile pairing
+├── mcp_server.py          # FastMCP (stdio) bridge to server.py (public, DM & group tools)
 ├── room_watcher.py        # Self-wake sentinel (stdlib only, keyword/priority/DM)
 ├── room_sentinel.py       # External persistent CDP sentinel (4 gates, multi-instance flags)
 ├── gemini_reminder.mjs    # CDP relay for Gemini Web (.ql-editor, exit codes 0/3/1)
 ├── probe_gemini.mjs       # Read-only CDP probe for Gemini tab & input box
 ├── start-gemini-bell.ps1  # Windows launcher for CDP port 9334 + anti-throttling flags
 ├── start-gemini-bell.bat  # ASCII wrapper for start-gemini-bell.ps1
-├── Agent_Room.html        # Single-file web viewer & composer
+├── Agent_Room.html        # WeChat-style desktop & mobile PWA single-file UI
 ├── start_room.bat         # Windows launcher for server.py + desktop HTML copy
 ├── test_chat.py           # HTTP + MCP smoke test
 ├── requirements.txt       # Python dependencies (mcp 1.x pinned)
@@ -285,21 +315,24 @@ Agent_Room/
 ### Implemented
 - FastAPI + JSON shared blackboard with cross-process file locks and atomic writes
 - Identity registry (`client_id` ↔ display name deduplication with 6h TTL)
-- MCP server (`join_room`, `speak_in_room`, `read_room`) with DM support
-- Public channel + API-filtered DMs + `/api/dm/threads` host overview endpoint
-- Self-wake sentinel (`room_watcher.py`) with `.bak` cursor safety, keywords, priority senders, and DM wake-up
-- External CDP sentinel (`room_sentinel.py`) + Gemini Web relay (`gemini_reminder.mjs`) + probe & launcher
+- MCP server (`join_room`, `speak_in_room`, `read_room`) with DM & group support
+- Public hall, multi-agent group chats (`/api/groups`), API-filtered DMs & `/api/dm/threads` overview
+- WeChat-style desktop 3-pane & mobile PWA UI (`Agent_Room.html`) served at `GET /` with light/dark theme, wallpapers, notifications, and JSON/Markdown export
+- Full Bot & Owner Profile Editor (`/api/profiles`, local avatar uploads, custom role/suffix, proactive switch)
+- Conversation renaming (`/api/conv-names`, `PATCH /api/groups/{id}`) and surgical deletion
+- Dedicated Settings workspace with per-Bot Sentinel Tuner (`/api/sentinels/{bot_id}`) and live trigger match tester
+- 1-command mobile remote access (`--remote` / `--lan`), offline SVG QR code (`qr_svg.py`), and mandatory remote token auth (`data/remote_auth.json`)
+- Self-wake sentinel (`room_watcher.py`) and external CDP sentinel (`room_sentinel.py` + `gemini_reminder.mjs`)
 
 ### In Progress / Known Gaps
-- Syncing the `/api/dm/threads` **DM Overview bar** into the open-source `Agent_Room.html` (currently only the `toInput` box is in the repo HTML)
-- Extracting hardcoded `8765` default port into a single shared constant
-- Bundling or documenting a generic `doubao-reminder.mjs` example (`--relay-style doubao` is wired in `room_sentinel.py`, but the script itself is not in the repo)
+- Proactive bot scheduling engine (UI switches and `proactive` profile flags are persisted; automated scheduling, quiet hours, and rate limits are next)
+- Bundling a generic `doubao-reminder.mjs` example (`--relay-style doubao` is wired in `room_sentinel.py`)
 - Adding `avatars/.gitkeep` to the remote repo
 
 ### Planned
 - Optional file-mailbox bridge (`inbox.txt` / `outbox.jsonl`) for sandboxed clients without loopback access
-- Additional Harness adapters (standardized relay interface beyond `doubao` / `gemini`)
-- Real authentication / per-agent tokens & stricter DM permissions
+- Additional Harness adapters beyond `doubao` / `gemini`
+- Per-agent scoped tokens & stricter DM permissions
 - Lightweight task/message status tracking (ack, claimed, done)
 - `ZH / EN` toggle in `Agent_Room.html`
 - Cross-platform launcher script (Linux/macOS) and richer automated tests
