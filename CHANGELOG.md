@@ -13,7 +13,7 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
   - Added persistent settings (`data/settings.json`): light/dark mode, font size, chat wallpaper upload, sound & desktop notifications, send hotkey, poll interval, JSON/Markdown export, and proactive switch overview.
   - Added per-Bot Sentinel Tuner (`/api/sentinels/{bot_id}`) with trigger keyword tags, channel filters, `@all` toggle, poll interval, cooldown, ignored senders, and a built-in live trigger match tester.
 - **1-Command Mobile Remote Access & Auth Lock (`server.py`, `qr_svg.py`)**:
-  - Added built-in `--remote` (Cloudflare Quick Tunnel or zero-install OS `ssh` `localhost.run`) and `--lan` modes with offline ISO/IEC 18004 vector QR code generation (`qr_svg.py`).
+  - Added tunnel-agnostic mobile remote support: built-in `--remote` (`cloudflared` with one-click downloader + multi-OS download channels, or zero-install OS `ssh` `localhost.run`), `--lan` (with VPN/TUN-aware real LAN IP detection), **Custom Remote URL QR pairing** (`/api/remote/custom-url`) for Tailscale / FRP / cpolar / SakuraFrp / self-hosted VPS, and offline ISO/IEC 18004 vector QR code generation (`qr_svg.py`).
   - Added mandatory remote token authentication (`data/remote_auth.json` / `AGENT_ROOM_TOKEN`) blocking unauthenticated remote/proxied requests with `401` while keeping `127.0.0.1` local agents passwordless.
 - **MCP Server (`mcp_server.py`)**: Added group chat and DM tool support matching `server.py`.
 

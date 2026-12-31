@@ -3403,14 +3403,18 @@
 
       let showTokenPlain = false;
       let selectedProvider = 'auto';
+      let selectedGuideTab = 'cloudflared';
 
       function renderRemoteState(st) {
         wrap.innerHTML = '';
         const tun = st.tunnel || {};
         const isLive = Boolean(tun.running && tun.publicUrl);
         const token = st.token || '';
+        const customUrl = (st.customRemoteUrl || '').replace(/\/+$/, '');
         const mobilePublicUrl = isLive ? (tun.publicUrl.replace(/\/+$/, '') + '/?token=' + encodeURIComponent(token)) : '';
+        const mobileCustomUrl = customUrl ? (customUrl + '/?token=' + encodeURIComponent(token)) : '';
         const mobileLanUrl = (st.lanUrl || '').replace(/\/+$/, '') + '/?token=' + encodeURIComponent(token);
+        const dl = st.downloadChannels || {};
 
         // Card 1: One-click Public Remote Tunnel
         const c1 = document.createElement('div');
@@ -3421,15 +3425,15 @@
         const pillHtml = isLive
           ? '<span class="remote-pill live">● 公网 HTTPS 已连通（' + (tun.provider || '') + '）</span>'
           : (tun.running ? '<span class="remote-pill">正在分配公网 HTTPS 地址…</span>' : '<span class="remote-pill">未开启公网隧道</span>');
-        r1.innerHTML = '<div class="set-info"><div class="set-lbl">出门在外 · 手机公网远程指挥</div><div class="set-desc">电脑保持开机，手机 4G/5G 扫下方二维码即可全屏进入，随时 @任意 AI 干活或调哨兵（免服务器、免费 HTTPS）</div><div style="margin-top:6px;">' + pillHtml + '</div></div>';
+        r1.innerHTML = '<div class="set-info"><div class="set-lbl">出门在外 · 一键公网隧道（零配置开箱）</div><div class="set-desc">电脑保持开机，手机 4G/5G 扫码即可全屏进入，随时 @任意 AI 干活或调哨兵（免服务器、免费 HTTPS）</div><div style="margin-top:6px;">' + pillHtml + '</div></div>';
         c1.appendChild(r1);
 
         const rCtrl = document.createElement('div');
         rCtrl.className = 'set-row';
         const provSel = document.createElement('select');
         provSel.className = 'set-select';
-        const cfTag = st.hasCloudflared ? '已就绪' : '需安装';
-        const sshTag = st.hasSsh ? '已内置免装' : '未检测到';
+        const cfTag = st.hasCloudflared ? '已就绪 · 推荐' : '需下载';
+        const sshTag = st.hasSsh ? '已内置 · 临时测试' : '未检测到';
         provSel.innerHTML =
           '<option value="auto">自动选择隧道（推荐）</option>' +
           '<option value="cloudflared">Cloudflare Tunnel（' + cfTag + '）</option>' +
@@ -3438,7 +3442,29 @@
         provSel.addEventListener('change', () => { selectedProvider = provSel.value; });
 
         const btnBox = document.createElement('div');
-        btnBox.style.cssText = 'display:flex;gap:8px;align-items:center;flex-shrink:0;';
+        btnBox.style.cssText = 'display:flex;gap:8px;align-items:center;flex-wrap:wrap;flex-shrink:0;';
+        if (!st.hasCloudflared) {
+          const dlCfBtn = document.createElement('button');
+          dlCfBtn.type = 'button';
+          dlCfBtn.className = 'btn-flat';
+          dlCfBtn.style.color = 'var(--wx-link)';
+          dlCfBtn.textContent = '一键下载 cloudflared（推荐）';
+          dlCfBtn.addEventListener('click', async () => {
+            dlCfBtn.disabled = true;
+            dlCfBtn.textContent = '正在下载官方 cloudflared…';
+            try {
+              const res = await apiFetch('/api/remote/install-cloudflared', { method: 'POST' });
+              const data = await res.json();
+              if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+              renderRemoteState(data);
+            } catch (e) {
+              dlCfBtn.disabled = false;
+              dlCfBtn.textContent = '下载失败，点击重试';
+              alert('下载 cloudflared 失败：' + (e.message || '请检查网络，或下方手动下载放入 bin/ 目录'));
+            }
+          });
+          btnBox.appendChild(dlCfBtn);
+        }
         const toggleBtn = document.createElement('button');
         toggleBtn.type = 'button';
         toggleBtn.className = isLive || tun.running ? 'btn-flat' : 'btn-send';
@@ -3479,7 +3505,11 @@
 
           const qrInfo = document.createElement('div');
           qrInfo.className = 'qr-info';
-          qrInfo.innerHTML = '<div class="set-lbl">手机扫码一键直连（自动带口令登录）</div><div class="set-desc">打开后点浏览器「添加到主屏幕」，即可作为全屏独立 App 随时使用</div>';
+          const provNote = tun.provider === 'ssh'
+            ? '提示：SSH 免费节点（localhost.run）隔几分钟会轮换域名；长期稳定请优先使用 Cloudflare / Tailscale / 自建反代'
+            : '打开后点浏览器「添加到主屏幕」，即可作为全屏独立 App 随时使用（Cloudflare 隧道不轮换域名）';
+          qrInfo.innerHTML = '<div class="set-lbl">手机扫码一键直连（自动带口令登录）</div><div class="set-desc"></div>';
+          qrInfo.querySelector('.set-desc').textContent = provNote;
           const urlBox = document.createElement('div');
           urlBox.className = 'code-copy-box';
           const urlTxt = document.createElement('span');
@@ -3523,12 +3553,86 @@
         }
         wrap.appendChild(c1);
 
-        // Card 2: Security Auth Token
+        // Card 2: Custom Remote URL (Vendor-Neutral QR for Tailscale / FRP / cpolar / SakuraFrp / VPS)
+        const cCustom = document.createElement('div');
+        cCustom.className = 'set-card';
+        const cuRow = document.createElement('div');
+        cuRow.className = 'set-row-col';
+        cuRow.innerHTML = '<div class="set-info"><div class="set-lbl">自定义远程地址（兼容 Tailscale / FRP / cpolar / 樱花穿透 / 自建 VPS）</div><div class="set-desc">如果你不用 Cloudflare，把自己的任意远程域名填在这里，Agent_Room 直接为你合成带口令的扫码登录二维码</div></div>';
+        const cuBar = document.createElement('div');
+        cuBar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;';
+        const cuInp = document.createElement('input');
+        cuInp.type = 'text';
+        cuInp.className = 'set-inp';
+        cuInp.style.flex = '1';
+        cuInp.style.minWidth = '200px';
+        cuInp.value = customUrl;
+        cuInp.placeholder = '如：https://my-pc.tailxxxx.ts.net 或 https://room.yourdomain.com';
+        const cuSave = document.createElement('button');
+        cuSave.type = 'button';
+        cuSave.className = 'btn-send';
+        cuSave.textContent = '生成二维码';
+        const cuClr = document.createElement('button');
+        cuClr.type = 'button';
+        cuClr.className = 'btn-flat';
+        cuClr.textContent = '清除';
+        cuSave.addEventListener('click', async () => {
+          const val = cuInp.value.trim();
+          const res = await apiFetch('/api/remote/custom-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: val }),
+          });
+          const data = await res.json();
+          if (!res.ok) { alert(data.detail || '保存失败'); return; }
+          renderRemoteState(data);
+        });
+        cuClr.addEventListener('click', async () => {
+          const res = await apiFetch('/api/remote/custom-url', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ url: '' }),
+          });
+          if (res.ok) renderRemoteState(await res.json());
+        });
+        cuBar.append(cuInp, cuClr, cuSave);
+        cuRow.appendChild(cuBar);
+        cCustom.appendChild(cuRow);
+
+        if (customUrl) {
+          const cQr = document.createElement('div');
+          cQr.className = 'qr-card';
+          const qBox = document.createElement('div');
+          qBox.className = 'qr-img-box';
+          qBox.style.cssText = 'width:144px;height:144px;';
+          const qImg = document.createElement('img');
+          qImg.alt = '自定义远程地址二维码';
+          qImg.src = resolveAvatarUrl('/api/remote/qr.svg?text=' + encodeURIComponent(mobileCustomUrl));
+          qBox.appendChild(qImg);
+          const qInfo = document.createElement('div');
+          qInfo.className = 'qr-info';
+          qInfo.innerHTML = '<div class="set-lbl">专属远程扫码入口已就绪</div><div class="set-desc">' + customUrl + '</div>';
+          const cpC = document.createElement('button');
+          cpC.type = 'button';
+          cpC.className = 'btn-send';
+          cpC.style.width = 'fit-content';
+          cpC.textContent = '复制专属直达链接';
+          cpC.addEventListener('click', async () => {
+            try { await navigator.clipboard.writeText(mobileCustomUrl); cpC.textContent = '已复制'; setTimeout(() => { cpC.textContent = '复制专属直达链接'; }, 1500); }
+            catch { prompt('专属远程直达链接：', mobileCustomUrl); }
+          });
+          qInfo.appendChild(cpC);
+          cQr.append(qBox, qInfo);
+          cCustom.appendChild(cQr);
+        }
+        wrap.appendChild(cCustom);
+
+        // Card 3: Security Auth Token
         const c2 = document.createElement('div');
         c2.className = 'set-card';
         const tkRow = document.createElement('div');
         tkRow.className = 'set-row-col';
-        tkRow.innerHTML = '<div class="set-info"><div class="set-lbl">远程访问安全口令（已强制开启）</div><div class="set-desc">本机 127.0.0.1 的 AI 与哨兵免密直通；任何手机/公网连接必须校验此口令，防止外人偷看或遥控你的 AI</div></div>';
+        tkRow.innerHTML = '<div class="set-info"><div class="set-lbl">远程访问安全口令（对所有远程框架生效）</div><div class="set-desc">本机 127.0.0.1 的 AI 与哨兵免密直通；任何手机/公网/反代连接均强制校验此口令，防止外人偷看或遥控你的 AI</div></div>';
         const tkBar = document.createElement('div');
         tkBar.style.cssText = 'display:flex;gap:8px;flex-wrap:wrap;align-items:center;';
         const tkInp = document.createElement('input');
@@ -3575,22 +3679,130 @@
         c2.appendChild(tkRow);
         wrap.appendChild(c2);
 
-        // Card 3: LAN & Open-Source CLI Modes
+        // Card 4: Multi-Framework Remote Guides + Download Channels
         const c3 = document.createElement('div');
         c3.className = 'set-card';
-        const lanRow = document.createElement('div');
-        lanRow.className = 'set-row-col';
-        lanRow.innerHTML = '<div class="set-info"><div class="set-lbl">局域网 & 进阶私网（GitHub 通用方案）</div><div class="set-desc">同 Wi-Fi 下可用 --lan 局域网直连；长期外出高频使用推荐安装 cloudflared 或 Tailscale（最稳、零丢包）</div></div>';
+        const gRow = document.createElement('div');
+        gRow.className = 'set-row-col';
+        gRow.innerHTML = '<div class="set-info"><div class="set-lbl">多框架远程接入指南 & 下载渠道</div><div class="set-desc">不绑定单一服务商，按你的网络环境任选其一（国内裸连优先 Tailscale / FRP / cpolar）</div></div>';
+
+        const tabSeg = document.createElement('div');
+        tabSeg.className = 'seg-group';
+        tabSeg.style.flexWrap = 'wrap';
+        const guideDefs = [
+          {
+            id: 'cloudflared',
+            label: 'Cloudflare',
+            text:
+              '# 免费 HTTPS、不换域名、不限速（无需注册账号）\n' +
+              '# 方式 A：点上方「一键下载 cloudflared」后直接开启\n' +
+              '# 方式 B：包管理器安装\n' +
+              'Windows: ' + (dl.winget || 'winget install --id Cloudflare.cloudflared -e') + '\n' +
+              'macOS:   ' + (dl.brew || 'brew install cloudflared') + '\n' +
+              '命令行启动: python server.py --remote --tunnel cloudflared',
+            links: [
+              ['官方 GitHub Releases', dl.releases || 'https://github.com/cloudflare/cloudflared/releases/latest'],
+              ['Windows 64位直链', dl.winDirect || 'https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe'],
+              ['Cloudflare 官方下载页', dl.docs || 'https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/'],
+            ],
+          },
+          {
+            id: 'tailscale',
+            label: 'Tailscale 私网',
+            text:
+              '# 国内手机 4G/5G 裸连最稳、零公网暴露、端到端加密\n' +
+              '# 1. 电脑和手机分别安装 Tailscale 并登录同一账号\n' +
+              '# 2. 电脑端执行（自动分配私有 HTTPS 域名）：\n' +
+              'tailscale serve 8765\n' +
+              '# 3. 将输出的 https://<主机名>.tailxxxx.ts.net 填入上方「自定义远程地址」即可扫码',
+            links: [
+              ['Tailscale 官方下载', 'https://tailscale.com/download'],
+            ],
+          },
+          {
+            id: 'frp',
+            label: 'FRP / 自建VPS',
+            text:
+              '# 适合有国内/海外云服务器的用户，纯国内直连延迟最低\n' +
+              '# 方式 A：SSH 反向隧道 + Nginx 反代\n' +
+              'ssh -N -R 127.0.0.1:18765:127.0.0.1:8765 root@你的服务器IP\n\n' +
+              '# 方式 B：frpc.toml 示例\n' +
+              '[[proxies]]\n' +
+              'name = "agent-room"\n' +
+              'type = "http"\n' +
+              'localIP = "127.0.0.1"\n' +
+              'localPort = 8765\n' +
+              'customDomains = ["room.yourdomain.com"]\n' +
+              '# 配好后把 https://room.yourdomain.com 填入上方「自定义远程地址」即可扫码',
+            links: [
+              ['FRP 官方仓库', 'https://github.com/fatedier/frp/releases'],
+            ],
+          },
+          {
+            id: 'cn_tunnel',
+            label: 'cpolar / 樱花穿透',
+            text:
+              '# 国内免备案内网穿透，手机 4G/5G 裸连流畅\n' +
+              '# cpolar 示例：\n' +
+              'cpolar http 8765\n\n' +
+              '# SakuraFrp（樱花穿透）：\n' +
+              '# 创建 HTTP/HTTPS 隧道指向 127.0.0.1:8765 即可\n' +
+              '# 拿到公网地址后填入上方「自定义远程地址」自动合成安全扫码二维码',
+            links: [
+              ['cpolar 官网', 'https://www.cpolar.com/'],
+              ['SakuraFrp 官网', 'https://www.natfrp.com/'],
+            ],
+          },
+          {
+            id: 'lan',
+            label: '局域网直连',
+            text:
+              '# 同 Wi-Fi 下毫秒级直连，不经任何外部服务器\n' +
+              'python server.py --lan\n' +
+              '当前检测到的局域网地址：' + (st.lanUrl || 'http://127.0.0.1:8765'),
+            links: [],
+          },
+        ];
+
         const cliBox = document.createElement('div');
         cliBox.className = 'remote-logs';
-        cliBox.textContent =
-          '# 1) 一键公网 HTTPS 远程（支持 cloudflared 或内置 SSH 隧道）\n' +
-          'python server.py --remote\n\n' +
-          '# 2) 同 Wi-Fi 局域网扫码访问（本机局域网地址：' + (st.lanUrl || '') + '）\n' +
-          'python server.py --lan\n\n' +
-          '# 3) Tailscale 私有加密 HTTPS（极客推荐，零公网暴露）\n' +
-          'tailscale serve 8765';
-        lanRow.appendChild(cliBox);
+        cliBox.style.maxHeight = '210px';
+        const linkRow = document.createElement('div');
+        linkRow.style.cssText = 'display:flex;gap:12px;flex-wrap:wrap;padding-top:2px;';
+
+        function syncGuideTab() {
+          const cur = guideDefs.find((g) => g.id === selectedGuideTab) || guideDefs[0];
+          tabSeg.querySelectorAll('.seg-btn').forEach((btn) => {
+            btn.classList.toggle('active', btn.dataset.gid === cur.id);
+          });
+          cliBox.textContent = cur.text;
+          linkRow.innerHTML = '';
+          for (const [label, href] of cur.links) {
+            const a = document.createElement('a');
+            a.href = href;
+            a.target = '_blank';
+            a.rel = 'noopener';
+            a.className = 'link-btn';
+            a.textContent = '↗ ' + label;
+            linkRow.appendChild(a);
+          }
+        }
+
+        for (const g of guideDefs) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'seg-btn';
+          b.dataset.gid = g.id;
+          b.textContent = g.label;
+          b.addEventListener('click', () => {
+            selectedGuideTab = g.id;
+            syncGuideTab();
+          });
+          tabSeg.appendChild(b);
+        }
+        syncGuideTab();
+
+        gRow.append(tabSeg, cliBox, linkRow);
 
         if (st.bindHost === '0.0.0.0' && st.lanIp && st.lanIp !== '127.0.0.1') {
           const lanQr = document.createElement('div');
@@ -3604,11 +3816,21 @@
           lBox.appendChild(lImg);
           const lInfo = document.createElement('div');
           lInfo.className = 'qr-info';
-          lInfo.innerHTML = '<div class="set-lbl">局域网扫码直连已就绪</div><div class="set-desc">' + st.lanUrl + '</div>';
+          lInfo.innerHTML = '<div class="set-lbl">同 Wi-Fi 局域网扫码直连已就绪</div><div class="set-desc">' + st.lanUrl + '</div>';
+          const cpLan = document.createElement('button');
+          cpLan.type = 'button';
+          cpLan.className = 'btn-flat';
+          cpLan.style.width = 'fit-content';
+          cpLan.textContent = '复制局域网直达链接';
+          cpLan.addEventListener('click', async () => {
+            try { await navigator.clipboard.writeText(mobileLanUrl); cpLan.textContent = '已复制'; setTimeout(() => { cpLan.textContent = '复制局域网直达链接'; }, 1400); }
+            catch { prompt('局域网直达链接：', mobileLanUrl); }
+          });
+          lInfo.appendChild(cpLan);
           lanQr.append(lBox, lInfo);
-          lanRow.appendChild(lanQr);
+          gRow.appendChild(lanQr);
         }
-        c3.appendChild(lanRow);
+        c3.appendChild(gRow);
         wrap.appendChild(c3);
       }
 

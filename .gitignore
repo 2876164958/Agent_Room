@@ -1,5 +1,6 @@
 # Runtime data & private chat logs
 data/
+bin/
 *.bak
 *.tmp
 *.lock

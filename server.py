@@ -36,6 +36,7 @@ from pydantic import BaseModel, Field
 import qr_svg
 
 BASE_DIR = Path(__file__).resolve().parent
+BIN_DIR = BASE_DIR / "bin"
 HTML_FILE = BASE_DIR / "Agent_Room.html"
 DATA_DIR = BASE_DIR / "data"
 AVATARS_DIR = BASE_DIR / "avatars"
@@ -206,6 +207,20 @@ def _detect_lan_ip() -> str:
                 candidates.append(ip)
     except OSError:
         pass
+    if sys.platform == "win32":
+        try:
+            out = subprocess.check_output(
+                ["ipconfig"],
+                text=True,
+                errors="replace",
+                creationflags=0x08000000,
+                timeout=3,
+            )
+            for ip in re.findall(r"IPv4[^:]*:\s*([0-9]+\.[0-9]+\.[0-9]+\.[0-9]+)", out):
+                if ip not in candidates:
+                    candidates.append(ip)
+        except Exception:
+            pass
     try:
         s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         s.connect(("223.5.5.5", 53))
@@ -237,7 +252,42 @@ def _detect_lan_ip() -> str:
     return valid[0][1] if valid else "127.0.0.1"
 
 
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _TUNNEL_URL_RE = re.compile(r"https://[a-zA-Z0-9._-]+\.(?:trycloudflare\.com|lhr\.life)")
+
+
+def _find_cloudflared() -> str | None:
+    local_name = "cloudflared.exe" if sys.platform == "win32" else "cloudflared"
+    local_bin = BIN_DIR / local_name
+    if local_bin.is_file():
+        return str(local_bin)
+    return shutil.which("cloudflared")
+
+
+def _download_cloudflared_binary() -> str:
+    import platform
+    import urllib.request
+
+    BIN_DIR.mkdir(parents=True, exist_ok=True)
+    mach = platform.machine().lower()
+    if sys.platform == "win32":
+        fname = "cloudflared-windows-amd64.exe"
+        dst = BIN_DIR / "cloudflared.exe"
+    elif sys.platform == "darwin":
+        arch = "arm64" if "arm" in mach or "aarch" in mach else "amd64"
+        raise RuntimeError(f"macOS 请执行 brew install cloudflared ({arch})")
+    else:
+        arch = "arm64" if "arm" in mach or "aarch" in mach else "amd64"
+        fname = f"cloudflared-linux-{arch}"
+        dst = BIN_DIR / "cloudflared"
+
+    url = f"https://github.com/cloudflare/cloudflared/releases/latest/download/{fname}"
+    tmp = dst.with_suffix(dst.suffix + ".tmp")
+    urllib.request.urlretrieve(url, str(tmp))
+    if sys.platform != "win32":
+        os.chmod(tmp, 0o755)
+    os.replace(tmp, dst)
+    return str(dst)
 
 
 class _TunnelManager:
@@ -255,13 +305,13 @@ class _TunnelManager:
         assert proc.stdout is not None
         try:
             for raw_line in proc.stdout:
-                line = raw_line.strip()
+                line = _ANSI_RE.sub("", raw_line).strip()
                 if not line:
                     continue
                 with self._lock:
                     self._logs.append(line)
                     m = _TUNNEL_URL_RE.search(line)
-                    if m and not self._public_url:
+                    if m:
                         self._public_url = m.group(0)
                         self._error = ""
                         self._url_event.set()
@@ -278,7 +328,7 @@ class _TunnelManager:
 
     def start(self, provider: str = "auto", port: int = 8765) -> dict:
         self.stop()
-        cf_bin = shutil.which("cloudflared")
+        cf_bin = _find_cloudflared()
         ssh_bin = shutil.which("ssh")
 
         chosen = (provider or "auto").strip().lower()
@@ -286,7 +336,7 @@ class _TunnelManager:
             chosen = "cloudflared" if cf_bin else ("ssh" if ssh_bin else "")
         if chosen == "cloudflared":
             if not cf_bin:
-                return self._set_err("未检测到 cloudflared（可切换为「SSH 免装隧道」或安装 cloudflared）")
+                return self._set_err("未检测到 cloudflared（可点下方「一键安装 cloudflared」获得不换域名、不限速的稳定 HTTPS 隧道）")
             cmd = [cf_bin, "tunnel", "--no-autoupdate", "--url", f"http://127.0.0.1:{port}"]
         elif chosen == "ssh":
             if not ssh_bin:
@@ -304,7 +354,7 @@ class _TunnelManager:
                 "nokey@localhost.run",
             ]
         else:
-            return self._set_err("未检测到可用的远程隧道工具（需要 ssh 或 cloudflared）")
+            return self._set_err("未检测到可用的远程隧道工具（需要 cloudflared 或 ssh）")
 
         creationflags = 0x08000000 if sys.platform == "win32" else 0  # CREATE_NO_WINDOW
         with self._lock:
@@ -1514,6 +1564,10 @@ class RemoteTokenIn(BaseModel):
     rotate: bool = Field(default=False)
 
 
+class RemoteCustomUrlIn(BaseModel):
+    url: str = Field(default="", max_length=300)
+
+
 _APP_ICON_SVG = (
     '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128">'
     '<rect width="128" height="128" rx="28" fill="#07C160"/>'
@@ -1593,7 +1647,10 @@ def auth_logout():
 
 def _remote_status_payload(request: Request | None = None) -> dict:
     lan_ip = _detect_lan_ip()
-    token = _get_room_token()
+    with file_lock():
+        auth_data = _read_auth_unlocked()
+    token = str(auth_data.get("token") or "")
+    custom_url = str(auth_data.get("customRemoteUrl") or "").strip()
     return {
         "ok": True,
         "lanIp": lan_ip,
@@ -1601,12 +1658,44 @@ def _remote_status_payload(request: Request | None = None) -> dict:
         "bindHost": SERVER_HOST,
         "port": SERVER_PORT,
         "token": token,
+        "customRemoteUrl": custom_url,
         "isLocal": _is_local_request(request) if request is not None else True,
-        "hasCloudflared": bool(shutil.which("cloudflared")),
+        "hasCloudflared": bool(_find_cloudflared()),
         "hasSsh": bool(shutil.which("ssh")),
         "hasTailscale": bool(shutil.which("tailscale")),
+        "downloadChannels": {
+            "releases": "https://github.com/cloudflare/cloudflared/releases/latest",
+            "winDirect": "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe",
+            "winget": "winget install --id Cloudflare.cloudflared -e",
+            "brew": "brew install cloudflared",
+            "docs": "https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/",
+        },
         "tunnel": _tunnel.status(),
     }
+
+
+@app.post("/api/remote/custom-url")
+def remote_set_custom_url(payload: RemoteCustomUrlIn, request: Request):
+    raw = (payload.url or "").strip().rstrip("/")
+    if raw and not re.match(r"^https?://[^\s]+$", raw, re.IGNORECASE):
+        raise HTTPException(status_code=400, detail="地址必须以 http:// 或 https:// 开头")
+    with file_lock():
+        data = _read_auth_unlocked()
+        if raw:
+            data["customRemoteUrl"] = raw
+        else:
+            data.pop("customRemoteUrl", None)
+        _write_auth_unlocked(data)
+    return _remote_status_payload(request)
+
+
+@app.post("/api/remote/install-cloudflared")
+def remote_install_cloudflared(request: Request):
+    try:
+        _download_cloudflared_binary()
+    except Exception as e:
+        raise HTTPException(status_code=500, detail=f"下载 cloudflared 失败：{e}")
+    return _remote_status_payload(request)
 
 
 @app.get("/api/remote/status")

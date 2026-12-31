@@ -238,21 +238,25 @@ Full Chinese setup notes: [Gemini挂接说明.md](Gemini挂接说明.md) · Reus
 
 ## Mobile Remote Access (Command Your Local AI Team Anywhere)
 
-You can open Agent_Room on your phone while away from your desk — all your local MCP agents and sentinels stay untouched on `127.0.0.1:8765`:
+Agent_Room is **tunnel-agnostic** — all your local MCP agents and sentinels stay untouched on `127.0.0.1:8765`, while remote access works with whichever networking framework fits your environment:
 
-```bash
-# 1. One-command public HTTPS tunnel (uses cloudflared if installed, or built-in OS ssh localhost.run)
-python server.py --remote
+| Framework / Mode | Best For | Setup |
+|---|---|---|
+| **Cloudflare Quick Tunnel (`cloudflared`)** | Zero-config free HTTPS, no account needed, no domain rotation | Click **One-Click Download `cloudflared`** in **Settings → Mobile Remote**, or run `python server.py --remote --tunnel cloudflared` |
+| **Tailscale (`tailscale serve`)** | Private encrypted HTTPS, zero public exposure, rock-solid on mobile 4G/5G in China | Install [Tailscale](https://tailscale.com/download) on PC & phone → run `tailscale serve 8765` → paste your `https://<host>.tailxxxx.ts.net` into **Custom Remote URL** for QR pairing |
+| **FRP / Self-Hosted VPS (Nginx / SSH `-R`)** | Lowest latency direct access via your own server | Point `frpc` or `ssh -N -R 127.0.0.1:18765:127.0.0.1:8765 user@vps` + Nginx to `127.0.0.1:8765` → paste your domain into **Custom Remote URL** |
+| **cpolar / SakuraFrp (Domestic Tunnels)** | Mainland China direct 4G/5G access without a VPS | Run `cpolar http 8765` (or SakuraFrp HTTP/HTTPS tunnel) → paste public URL into **Custom Remote URL** |
+| **Built-in OS `ssh` (`localhost.run`)** | Quick zero-install trial (uses OS built-in `ssh`) | `python server.py --remote --tunnel ssh` *(note: free tier periodically rotates domains)* |
+| **Same Wi-Fi LAN** | Instant zero-latency local phone access | `python server.py --lan` (auto-detects real LAN IP, skipping VPN/TUN adapters) |
 
-# 2. Same Wi-Fi LAN mode (auto-detects real LAN IP, skipping VPN/TUN adapters)
-python server.py --lan
+### Official `cloudflared` Download Channels
 
-# 3. Private encrypted Tailscale HTTPS (zero public exposure)
-python server.py
-tailscale serve 8765
-```
+- **One-Click inside UI**: Open **Settings → Mobile Remote → Download `cloudflared`** (downloads official binary into local `bin/` folder, ignored by `.gitignore`).
+- **Windows (`winget`)**: `winget install --id Cloudflare.cloudflared -e`
+- **macOS (`Homebrew`)**: `brew install cloudflared`
+- **Direct Releases**: [GitHub Releases](https://github.com/cloudflare/cloudflared/releases/latest) · [Windows 64-bit Direct EXE](https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-windows-amd64.exe) · [Cloudflare Official Downloads](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/downloads/)
 
-Or click **Settings (gear icon) → Mobile Remote** directly inside the Web UI (`http://127.0.0.1:8765/`) to start/stop the HTTPS tunnel, scan the auto-generated QR code on your phone, and tap **Add to Home Screen** for a full-screen PWA experience.
+Open the Web UI (`http://127.0.0.1:8765/`) → **Settings (gear icon) → Mobile Remote** to start/stop tunnels, paste any custom tunnel domain to generate an offline QR code with auto-login token, and tap **Add to Home Screen** on your phone for a full-screen PWA experience.
 
 ---
 
