@@ -536,7 +536,7 @@
       let inStr = false;
       let esc = false;
       let end = -1;
-      const limit = Math.min(s.length, start + 45000);
+      const limit = Math.min(s.length, start + 120000);
       for (let j = start; j < limit; j++) {
         const ch = s[j];
         if (inStr) {
@@ -576,6 +576,8 @@
 
   function isInsideOwnOrUserMessage(el) {
     if (!el || !el.closest) return false;
+    // DeepSeek / Claude assistant markdown containers never wrap user bubbles
+    if (el.closest('.ds-markdown, .font-claude-response')) return false;
     // Direct author role check (ChatGPT, Claude, etc.)
     const roleNode = el.closest('[data-message-author-role], [data-role]');
     if (roleNode) {
@@ -590,8 +592,9 @@
     const turnAttr = (msgWrap.getAttribute('data-turn') || '').toLowerCase();
     if (turnAttr === 'user' || turnAttr === 'human') return true;
     if (turnAttr === 'assistant') return false;
-    const txt = msgWrap.innerText || '';
-    if (txt.includes('[Agent_Room 本地工具协议已开启]') || txt.includes('[工具执行结果]')) return true;
+    // Only match when the message itself STARTS with our injected header (never when AI quotes it inside code/PPT)
+    const trimmed = (msgWrap.innerText || '').trimStart();
+    if (trimmed.startsWith('[Agent_Room 本地工具协议已开启]') || trimmed.startsWith('[工具执行结果]')) return true;
     return false;
   }
 
@@ -667,12 +670,18 @@
     const fullText = textChunks.join('\n');
     d.bodyHasTool = fullText.includes('"tool"') ? 1 : 0;
     if (d.bodyHasTool) {
-      // Cut after the latest protocol-ready or tool-result-end marker so we never match our own prompt
+      // Cut only after standalone line markers (never match quoted text inside JSON/code/PPT)
       let cutIdx = 0;
-      for (const marker of ['收到请简短回复「本地工具桥已就绪」', '本地工具桥已就绪', '[工具结果结束]']) {
-        const pos = fullText.lastIndexOf(marker);
-        if (pos >= 0 && pos + marker.length > cutIdx) {
-          cutIdx = pos + marker.length;
+      const lineMarkers = [
+        /(?:^|\n)\[工具结果结束\](?=\n|$)/g,
+        /(?:^|\n)规则：不要伪造工具结果；[^\n]*收到请简短回复「本地工具桥已就绪」。(?=\n|$)/g,
+        /(?:^|\n)本地工具桥已就绪[。！!]?(?=\n|$)/g,
+      ];
+      for (const re of lineMarkers) {
+        let m;
+        while ((m = re.exec(fullText)) !== null) {
+          const endPos = m.index + m[0].length;
+          if (endPos > cutIdx) cutIdx = endPos;
         }
       }
       const tail = fullText.slice(cutIdx);
