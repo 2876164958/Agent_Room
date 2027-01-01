@@ -180,7 +180,8 @@
     busy: false,
     watchStatus: '监听中',
     pendingApproval: null,   // { tool, args, key }
-    lastManualResult: null,  // { tool, text, ok, copied, t }
+    lastManualResult: null,  // { seq, tool, text, ok, copied, isNew, t }
+    manualSeq: 0,
     lastCandidateKey: '',
     lastCandidateText: '',
     lastCandidateChangeTs: 0,
@@ -743,23 +744,21 @@
   function buildProtocolPrompt() {
     const dirs = state.allowedDirs.length ? state.allowedDirs.join(' , ') : '(请在 Agent_Room 设置 → 网页 AI 工作区确认授权目录)';
     const scopeLine = state.fullDiskMode
-      ? ('你当前的 Agent 身份为「' + state.botName + '」（站点：' + SITE.label + '），已开启【全盘模式】：拥有与本机终端相同的完整当前用户读写与命令权限。相对路径默认基于工作区（' + dirs + '），也可直接使用任意盘绝对路径（如 C:\\...、D:\\...、E:\\...）' + (state.drives.length ? ('（当前盘符：' + state.drives.join(' ') + '）') : '') + '；list_dir 传 path="/" 可列出本机全部盘符。')
-      : ('你当前的 Agent 身份为「' + state.botName + '」（站点：' + SITE.label + '），可以通过本机安全工具桥访问我授权的本地工作区：' + dirs);
+      ? ('我这边开了本地助手（当前工作区：' + dirs + '；全盘模式已开，可用绝对路径访问 ' + (state.drives.length ? state.drives.join(' / ') : '本机磁盘') + '，list_dir 传 path="/" 可列盘符）。')
+      : ('我这边开了本地助手，目前授权的目录是：' + dirs + '。');
     const modeNote = state.readOnly
-      ? '【权限】当前工作区为只读模式（仅允许 list_dir / read_file / search_files / room_read / room_speak）。'
-      : (state.allowRunCommand ? '' : '【权限】当前工作区已禁用 run_command（允许文件读写与聊天室工具）。');
+      ? '目前是只读模式，只能查目录、读文件和搜索。'
+      : (state.allowRunCommand ? '' : '目前禁用了 run_command，允许读写文件。');
     return [
-      '[Agent_Room 本地工具协议已开启]',
-      scopeLine,
-      modeNote,
-      '当你需要调用工具时，请**只在回答末尾输出一个 `local-tool` JSON 代码块**（每次一个，不要加 _example 字段），说完立即停止等待我回传结果，格式示例：',
+      '我们来协作处理一个本地任务（你的身份：' + state.botName + '）。' + scopeLine + (modeNote ? ' ' + modeNote : ''),
+      '需要看文件、改代码或跑命令时，请在回复末尾附上一个 `local-tool` JSON 代码块（每次只给一个，别带 _example），然后停下来等我把结果发给你：',
       '```local-tool',
       '{"tool": "list_dir", "path": "", "_example": true}',
       '```',
-      '可用工具（只填所需字段，相对路径默认基于首个授权目录' + (state.fullDiskMode ? '；全盘模式支持任意盘绝对路径，list_dir 的 path="/" 列出全部盘符' : '') + '）：',
+      '常用动作：',
       '- list_dir: {"tool":"list_dir", "path":"", "max_depth":2}',
       '- read_file: {"tool":"read_file", "path":"文件名", "start_line":1, "end_line":200}',
-      '- search_files: {"tool":"search_files", "path":"", "query":"关键词或文件名通配符", "glob":"*"}（同时搜文件名和内容）',
+      '- search_files: {"tool":"search_files", "path":"", "query":"关键词或通配符", "glob":"*"}',
       ...(state.readOnly ? [] : [
         '- write_file: {"tool":"write_file", "path":"文件名", "content":"完整内容"}',
         '- edit_file: {"tool":"edit_file", "path":"文件名", "target":"原文本", "replacement":"新文本"}',
@@ -767,9 +766,9 @@
       ...(!state.readOnly && state.allowRunCommand ? [
         '- run_command: {"tool":"run_command", "command":"命令", "cwd":""}',
       ] : []),
-      '- room_read: {"tool":"room_read", "limit":20}（读取 Agent_Room 聊天室）',
-      '- room_speak: {"tool":"room_speak", "name":"' + state.botName + '", "content":"消息", "to":"", "group_id":""}（在 Agent_Room 发言）',
-      '规则：不要伪造工具结果；收到「[工具执行结果]」后再继续分析或调用下一步。收到请简短回复「本地工具桥已就绪」。',
+      '- room_read: {"tool":"room_read", "limit":20}',
+      '- room_speak: {"tool":"room_speak", "name":"' + state.botName + '", "content":"消息", "to":"", "group_id":""}',
+      '不要自己猜输出，等我把执行结果贴给你再继续。明白的话简短回一句就行。',
     ].filter(Boolean).join('\n');
   }
 
@@ -823,11 +822,14 @@
 
     if (state.manualPaste) {
       const copied = await copyToClipboard(resultText);
+      state.manualSeq = (state.manualSeq || 0) + 1;
       state.lastManualResult = {
+        seq: state.manualSeq,
         tool: call.tool,
         text: resultText,
         ok: isOk,
         copied,
+        isNew: true,
         t: new Date().toTimeString().slice(0, 8),
       };
       addLog(copied ? '已复制结果，请手动 Ctrl+V 粘贴回车发送' : '结果已就绪，请点「复制结果」后手动粘贴');
@@ -1131,6 +1133,10 @@
     .dirs-tip { font-size:11px; color:#999; margin-top:2px; }
     .risk-warn { font-size:11px; line-height:1.45; color:#A8071A; background:#FFF2F0; border:1px solid #FFCCC7; border-radius:6px; padding:6px 8px; }
     .manual-box { background:#F6FFED; border:1px solid #B7EB8F; border-radius:8px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
+    .manual-box.is-new { border-color:#52C41A; box-shadow:0 0 0 2px rgba(82,196,26,0.16); }
+    .manual-head { display:flex; align-items:center; justify-content:space-between; gap:6px; flex-wrap:wrap; }
+    .new-badge { font-size:10.5px; font-weight:700; color:#fff; background:#07C160; padding:1px 6px; border-radius:10px; }
+    .seq-meta { font-size:10.5px; color:#52C41A; font-weight:600; }
     .manual-box pre { margin:0; font-size:11px; white-space:pre-wrap; word-break:break-all; max-height:92px; overflow:auto; background:#fff; padding:5px; border-radius:4px; border:1px solid #D9F7BE; color:#333; }
     .logs { border-top:1px solid #F0F0F0; padding-top:6px; max-height:86px; overflow-y:auto; font-size:11px; line-height:1.45; color:#777; }
     .warn { font-size:11.5px; color:#FA5151; background:#FFF5F5; padding:7px 9px; border-radius:6px; line-height:1.45; }
@@ -1165,12 +1171,26 @@
       '<div class="head-l">' +
       '<span class="dot" style="background:' + (state.bridgeOnline ? '#07C160' : '#FA5151') + ';"></span>' +
       '<span>本地工具桥 · ' + SITE.label + '</span></div>';
+    const headBtns = document.createElement('div');
+    headBtns.style.cssText = 'display:flex;align-items:center;gap:4px;';
+    const refHeadBtn = document.createElement('button');
+    refHeadBtn.type = 'button';
+    refHeadBtn.className = 'min-btn';
+    refHeadBtn.textContent = '↻ 刷新';
+    refHeadBtn.title = '刷新连接状态并重新扫描页面最新 local-tool';
+    refHeadBtn.addEventListener('click', async () => {
+      refHeadBtn.textContent = '刷新中…';
+      await refreshStatus();
+      await watchTick(true);
+      refHeadBtn.textContent = '↻ 刷新';
+    });
     const minBtn = document.createElement('button');
     minBtn.type = 'button';
     minBtn.className = 'min-btn';
     minBtn.textContent = '收起';
     minBtn.addEventListener('click', () => { state.collapsed = true; renderPanel(); });
-    head.appendChild(minBtn);
+    headBtns.append(refHeadBtn, minBtn);
+    head.appendChild(headBtns);
     card.appendChild(head);
 
     const body = document.createElement('div');
@@ -1198,10 +1218,25 @@
     if (state.lastManualResult) {
       const mr = state.lastManualResult;
       const mbox = document.createElement('div');
-      mbox.className = 'manual-box';
+      mbox.className = 'manual-box' + (mr.isNew ? ' is-new' : '');
+      const mHead = document.createElement('div');
+      mHead.className = 'manual-head';
       const mt = document.createElement('div');
       mt.style.cssText = 'font-weight:600;color:#237804;font-size:12px;';
-      mt.textContent = (mr.copied ? '已复制到剪贴板：' : '结果已就绪：') + mr.tool + '（请 Ctrl+V 发送）';
+      mt.textContent = (mr.copied ? '已复制：' : '待复制：') + mr.tool;
+      const meta = document.createElement('div');
+      meta.style.cssText = 'display:flex;align-items:center;gap:5px;';
+      const seqEl = document.createElement('span');
+      seqEl.className = 'seq-meta';
+      seqEl.textContent = (mr.seq ? ('#' + mr.seq + ' · ') : '') + (mr.t || '');
+      meta.appendChild(seqEl);
+      if (mr.isNew) {
+        const nb = document.createElement('span');
+        nb.className = 'new-badge';
+        nb.textContent = 'NEW';
+        meta.appendChild(nb);
+      }
+      mHead.append(mt, meta);
       const mpre = document.createElement('pre');
       mpre.textContent = mr.text.slice(0, 600);
       const mRow = document.createElement('div');
@@ -1215,9 +1250,21 @@
         cpBtn.textContent = ok ? '已复制 ✓' : '复制失败';
         if (ok) {
           state.lastManualResult.copied = true;
+          state.lastManualResult.isNew = false;
           addLog('已复制 ' + mr.tool + ' 结果到剪贴板');
+          renderPanel();
+          return;
         }
         setTimeout(() => { cpBtn.textContent = '再次复制结果'; }, 1200);
+      });
+      const rescanBtn = document.createElement('button');
+      rescanBtn.type = 'button';
+      rescanBtn.className = 'btn-flat';
+      rescanBtn.textContent = '刷新扫描';
+      rescanBtn.title = '重新扫描页面最新一条 local-tool';
+      rescanBtn.addEventListener('click', async () => {
+        await refreshStatus();
+        await watchTick(true);
       });
       const clrBtn = document.createElement('button');
       clrBtn.type = 'button';
@@ -1228,8 +1275,8 @@
         state.watchStatus = '监听中';
         renderPanel();
       });
-      mRow.append(cpBtn, clrBtn);
-      mbox.append(mt, mpre, mRow);
+      mRow.append(cpBtn, rescanBtn, clrBtn);
+      mbox.append(mHead, mpre, mRow);
       body.appendChild(mbox);
     }
 

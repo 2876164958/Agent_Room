@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "Agent_Room · 网页 AI 本地工具桥（全平台版）",
-  "version": "2.4.0",
+  "version": "2.4.1",
   "description": "实验性网页 AI 本地工具桥：默认「手动粘贴模式」（工具跑完仅复制结果到剪贴板，不自动填框/发送）；也可切换自动回填模式（有风控风险，请勿用于主力/付费号）。",
   "permissions": ["storage"],
   "host_permissions": [
