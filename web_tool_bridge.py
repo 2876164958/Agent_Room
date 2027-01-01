@@ -33,6 +33,8 @@ from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
 
+from atomic_json import atomic_write_json
+
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = BASE_DIR / "data"
 BRIDGE_CFG_FILE = DATA_DIR / "web_tool_bridge.json"
@@ -160,20 +162,7 @@ def _resolve_agent_policy(cfg: dict, agent_name: str = "") -> dict:
 
 
 def _write_cfg(cfg: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".wtb_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, BRIDGE_CFG_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(BRIDGE_CFG_FILE, cfg, prefix=".wtb_")
 
 
 def _list_system_drives() -> list[dict]:

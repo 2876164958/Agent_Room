@@ -38,6 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import qr_svg
+from atomic_json import atomic_write_json
 
 BASE_DIR = Path(__file__).resolve().parent
 BIN_DIR = BASE_DIR / "bin"
@@ -143,38 +144,12 @@ def _read_auth_unlocked() -> dict:
         data["token"] = env_tok
     elif not str(data.get("token") or "").strip():
         data["token"] = secrets.token_urlsafe(14)
-        DATA_DIR.mkdir(parents=True, exist_ok=True)
-        fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".auth_", suffix=".tmp")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-8") as f:
-                json.dump(data, f, ensure_ascii=False, indent=2)
-                f.flush()
-                os.fsync(f.fileno())
-            os.replace(tmp_path, AUTH_FILE)
-        finally:
-            if os.path.exists(tmp_path):
-                try:
-                    os.remove(tmp_path)
-                except OSError:
-                    pass
+        atomic_write_json(AUTH_FILE, data, prefix=".auth_")
     return data
 
 
 def _write_auth_unlocked(data: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".auth_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(data, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, AUTH_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(AUTH_FILE, data, prefix=".auth_")
 
 
 def _get_room_token() -> str:
@@ -522,21 +497,8 @@ def _read_unlocked() -> list[dict]:
 
 
 def _write_unlocked(messages: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
     # 同目录临时文件 + os.replace 原子替换，避免半截 JSON 被读到
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".msg_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(messages, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, DATA_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(DATA_FILE, messages, prefix=".msg_")
 
 
 def _read_members_unlocked() -> dict:
@@ -550,20 +512,7 @@ def _read_members_unlocked() -> dict:
 
 
 def _write_members_unlocked(members: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".mem_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(members, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, MEMBERS_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(MEMBERS_FILE, members, prefix=".mem_")
 
 
 def _prune_members_unlocked() -> dict:
@@ -646,20 +595,7 @@ def _read_groups_unlocked() -> list[dict]:
 
 
 def _write_groups_unlocked(groups: list[dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".grp_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(groups, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, GROUPS_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(GROUPS_FILE, groups, prefix=".grp_")
 
 
 def _dedupe_names(items: list[str] | None) -> list[str]:
@@ -691,20 +627,7 @@ def _read_profiles_unlocked() -> dict[str, dict]:
 
 
 def _write_profiles_unlocked(profiles: dict[str, dict]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".prf_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(profiles, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, PROFILES_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(PROFILES_FILE, profiles, prefix=".prf_")
 
 
 class ProfileUpdateIn(BaseModel):
@@ -744,20 +667,7 @@ def _read_conv_names_unlocked() -> dict[str, str]:
 
 
 def _write_conv_names_unlocked(names: dict[str, str]) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".cnm_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(names, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, CONV_NAMES_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(CONV_NAMES_FILE, names, prefix=".cnm_")
 
 
 class GroupRenameIn(BaseModel):
@@ -1007,20 +917,7 @@ def _read_proactive_state_unlocked() -> dict:
 
 
 def _write_proactive_state_unlocked(state: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".pro_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(state, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, PROACTIVE_STATE_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(PROACTIVE_STATE_FILE, state, prefix=".pro_")
 
 
 def _parse_hhmm(val: str) -> int | None:
@@ -1343,20 +1240,7 @@ threading.Thread(target=_proactive_loop, daemon=True).start()
 
 
 def _write_settings_unlocked(settings: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".set_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(settings, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, SETTINGS_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(SETTINGS_FILE, settings, prefix=".set_")
 
 
 def format_messages(messages: list[dict], group_names: dict[str, str] | None = None) -> str:
@@ -2661,20 +2545,7 @@ def _read_web_bridge_cfg_unlocked() -> dict:
 
 
 def _write_web_bridge_cfg_unlocked(cfg: dict) -> None:
-    DATA_DIR.mkdir(parents=True, exist_ok=True)
-    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".wtb_", suffix=".tmp")
-    try:
-        with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(cfg, f, ensure_ascii=False, indent=2)
-            f.flush()
-            os.fsync(f.fileno())
-        os.replace(tmp_path, WEB_BRIDGE_CFG_FILE)
-    finally:
-        if os.path.exists(tmp_path):
-            try:
-                os.remove(tmp_path)
-            except OSError:
-                pass
+    atomic_write_json(WEB_BRIDGE_CFG_FILE, cfg, prefix=".wtb_")
 
 
 def _probe_web_bridge_online() -> bool:
