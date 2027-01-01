@@ -11,9 +11,10 @@
   const READ_ONLY_TOOLS = new Set(['list_dir', 'read_file', 'search_files', 'find_files', 'room_read']);
   const KNOWN_TOOLS = new Set(['list_dir', 'read_file', 'search_files', 'find_files', 'write_file', 'edit_file', 'run_command', 'room_read', 'room_speak']);
   const TEMPLATE_PLACEHOLDERS = new Set(['文件名', '关键词或文件名通配符', '完整内容', '原文本', '新文本', '命令', '消息']);
-  const MAX_AUTO_STEPS = 8;
-  const STABLE_MS = 2000;
-  const SEND_DELAY_MS = 1600;
+  const MAX_AUTO_STEPS = 20;
+  const STABLE_MS = 1400;
+  const SEND_DELAY_MS = 1000;
+  const GEN_STUCK_OVERRIDE_MS = 6000;
 
   // ===== Multi-Platform Site Profile Detection =====
   const SITE_PROFILES = [
@@ -609,6 +610,10 @@
 
   function extractLatestToolCall(diag) {
     const d = diag || {};
+    // Collect ALL valid tool calls in true DOM order so repeated identical calls (e.g. two list_dir calls)
+    // get distinct occurrence counts (#1, #2, ...) and never get silently blocked by executedKeys!
+    const allCalls = [];
+
     // Pass 1: Code elements (including open Shadow DOMs & CodeMirror 6)
     const rawNodes = queryAllDeep(document, 'pre code, .cm-content, .view-lines, pre, code');
     d.codeCnt = rawNodes.length;
@@ -619,81 +624,80 @@
       return true;
     });
 
-    for (let i = filtered.length - 1; i >= 0; i--) {
+    for (let i = 0; i < filtered.length; i++) {
       const el = filtered[i];
       if (isInsideThinkingBlock(el)) { d.skipThink = (d.skipThink || 0) + 1; continue; }
       if (isInsideOwnOrUserMessage(el)) { d.skipUser = (d.skipUser || 0) + 1; continue; }
       const calls = extractValidToolCallsFromText(readCodeElementText(el), d);
-      if (calls.length) {
-        const chosen = calls[calls.length - 1];
-        const key = 'code:' + chosen.tool + ':' + chosen.raw;
-        return { ...chosen, key };
-      }
+      for (const c of calls) allCalls.push({ ...c, src: 'code' });
     }
 
-    // Pass 2: Assistant message blocks
-    const asstNodes = queryAllDeep(
-      document,
-      '[data-message-author-role="assistant"], [data-testid*="assistant"], .ds-markdown, [class*="markdown"], article'
-    );
-    d.asstCnt = asstNodes.length;
-    for (let i = asstNodes.length - 1; i >= 0; i--) {
-      const el = asstNodes[i];
-      if (isInsideThinkingBlock(el)) continue;
-      if (isInsideOwnOrUserMessage(el)) continue;
-      const txt = el.innerText || el.textContent || '';
-      if (!txt.includes('"tool"')) continue;
-      d.asstWithTool = (d.asstWithTool || 0) + 1;
-      const calls = extractValidToolCallsFromText(txt, d);
-      if (calls.length) {
-        const chosen = calls[calls.length - 1];
-        const key = 'asst:' + chosen.tool + ':' + chosen.raw;
-        return { ...chosen, key };
+    // Pass 2: Assistant message blocks (only if Pass 1 found nothing)
+    if (!allCalls.length) {
+      const asstNodes = queryAllDeep(
+        document,
+        '[data-message-author-role="assistant"], [data-testid*="assistant"], .ds-markdown, [class*="markdown"], article'
+      );
+      d.asstCnt = asstNodes.length;
+      for (let i = 0; i < asstNodes.length; i++) {
+        const el = asstNodes[i];
+        if (isInsideThinkingBlock(el)) continue;
+        if (isInsideOwnOrUserMessage(el)) continue;
+        const txt = el.innerText || el.textContent || '';
+        if (!txt.includes('"tool"')) continue;
+        d.asstWithTool = (d.asstWithTool || 0) + 1;
+        const calls = extractValidToolCallsFromText(txt, d);
+        for (const c of calls) allCalls.push({ ...c, src: 'asst' });
       }
     }
 
     // Pass 3: Universal full-page + same-origin iframe text tail fallback
-    // Works on ANY DOM structure (even custom <div> code viewers with zero <pre>/<code>/<article>)
-    const textChunks = [];
-    try {
-      const mainRoot = document.querySelector('main') || document.body;
-      if (mainRoot) textChunks.push(mainRoot.innerText || '');
-    } catch {}
-    try {
-      for (const fr of document.querySelectorAll('iframe')) {
-        try {
-          const fdoc = fr.contentDocument;
-          if (fdoc && fdoc.body) textChunks.push(fdoc.body.innerText || '');
-        } catch {}
-      }
-    } catch {}
-    const fullText = textChunks.join('\n');
-    d.bodyHasTool = fullText.includes('"tool"') ? 1 : 0;
-    if (d.bodyHasTool) {
-      // Cut only after standalone line markers (never match quoted text inside JSON/code/PPT)
-      let cutIdx = 0;
-      const lineMarkers = [
-        /(?:^|\n)\[工具结果结束\](?=\n|$)/g,
-        /(?:^|\n)规则：不要伪造工具结果；[^\n]*收到请简短回复「本地工具桥已就绪」。(?=\n|$)/g,
-        /(?:^|\n)本地工具桥已就绪[。！!]?(?=\n|$)/g,
-      ];
-      for (const re of lineMarkers) {
-        let m;
-        while ((m = re.exec(fullText)) !== null) {
-          const endPos = m.index + m[0].length;
-          if (endPos > cutIdx) cutIdx = endPos;
+    if (!allCalls.length) {
+      const textChunks = [];
+      try {
+        const mainRoot = document.querySelector('main') || document.body;
+        if (mainRoot) textChunks.push(mainRoot.innerText || '');
+      } catch {}
+      try {
+        for (const fr of document.querySelectorAll('iframe')) {
+          try {
+            const fdoc = fr.contentDocument;
+            if (fdoc && fdoc.body) textChunks.push(fdoc.body.innerText || '');
+          } catch {}
         }
-      }
-      const tail = fullText.slice(cutIdx);
-      d.tailHasTool = tail.includes('"tool"') ? 1 : 0;
-      const calls = extractValidToolCallsFromText(tail, d);
-      if (calls.length) {
-        const chosen = calls[calls.length - 1];
-        const key = 'body:' + chosen.tool + ':' + chosen.raw;
-        return { ...chosen, key };
+      } catch {}
+      const fullText = textChunks.join('\n');
+      d.bodyHasTool = fullText.includes('"tool"') ? 1 : 0;
+      if (d.bodyHasTool) {
+        let cutIdx = 0;
+        const lineMarkers = [
+          /(?:^|\n)\[工具结果结束\](?=\n|$)/g,
+          /(?:^|\n)规则：不要伪造工具结果；[^\n]*收到请简短回复「本地工具桥已就绪」。(?=\n|$)/g,
+          /(?:^|\n)本地工具桥已就绪[。！!]?(?=\n|$)/g,
+        ];
+        for (const re of lineMarkers) {
+          let m;
+          while ((m = re.exec(fullText)) !== null) {
+            const endPos = m.index + m[0].length;
+            if (endPos > cutIdx) cutIdx = endPos;
+          }
+        }
+        const tail = fullText.slice(cutIdx);
+        d.tailHasTool = tail.includes('"tool"') ? 1 : 0;
+        const calls = extractValidToolCallsFromText(tail, d);
+        for (const c of calls) allCalls.push({ ...c, src: 'body' });
       }
     }
-    return null;
+
+    if (!allCalls.length) return null;
+    const chosen = allCalls[allCalls.length - 1];
+    // Count how many times this exact tool JSON has appeared in the conversation
+    let occCount = 0;
+    for (const c of allCalls) {
+      if (c.tool === chosen.tool && c.raw === chosen.raw) occCount += 1;
+    }
+    const key = chosen.tool + '#' + occCount + ':' + chosen.raw;
+    return { ...chosen, key };
   }
 
   function extractLatestAssistantPlainText() {
@@ -897,20 +901,39 @@
     if (!forceNow && (!state.autoWatch || !state.bridgeOnline || state.busy || state.pendingApproval)) return;
     if (forceNow && (!state.bridgeOnline || state.busy)) return;
 
-    if (!forceNow && isGenerating()) {
-      state.lastCandidateChangeTs = Date.now();
-      if (state.watchStatus !== 'AI生成中…') {
-        state.watchStatus = 'AI生成中…';
-        renderPanel();
+    const diag = {};
+    const call = extractLatestToolCall(diag);
+
+    const generating = !forceNow && isGenerating();
+    if (generating) {
+      // Track candidate stability even while generating, so a false-positive stop icon never stalls forever
+      if (call && !state.executedKeys.has(call.key)) {
+        if (call.key !== state.lastCandidateKey || call.raw !== state.lastCandidateText) {
+          state.lastCandidateKey = call.key;
+          state.lastCandidateText = call.raw;
+          state.lastCandidateChangeTs = Date.now();
+        }
+        if (Date.now() - state.lastCandidateChangeTs < GEN_STUCK_OVERRIDE_MS) {
+          if (state.watchStatus !== 'AI生成中…') {
+            state.watchStatus = 'AI生成中…';
+            renderPanel();
+          }
+          return;
+        }
+        // Complete valid JSON unchanged for >= 6s despite stop-icon heuristic -> safe to proceed!
+      } else {
+        state.lastCandidateChangeTs = Date.now();
+        if (state.watchStatus !== 'AI生成中…') {
+          state.watchStatus = 'AI生成中…';
+          renderPanel();
+        }
+        return;
       }
-      return;
     } else if (state.watchStatus === 'AI生成中…') {
       state.watchStatus = '监听中';
       renderPanel();
     }
 
-    const diag = {};
-    const call = extractLatestToolCall(diag);
     if (call && (forceNow || !state.executedKeys.has(call.key))) {
       if (!forceNow) {
         if (call.key !== state.lastCandidateKey || call.raw !== state.lastCandidateText) {
@@ -987,6 +1010,15 @@
       if (t && (t.tagName === 'TEXTAREA' || t.isContentEditable)) {
         if (!state.busy) state.stepCount = 0;
       }
+    }
+  }, true);
+
+  document.addEventListener('click', (e) => {
+    if (state.busy) return;
+    const t = e.target;
+    if (t && t.closest && !t.closest('#ar-ds-bridge-root')) {
+      const btn = t.closest('button, [role="button"]');
+      if (btn) state.stepCount = 0;
     }
   }, true);
 
