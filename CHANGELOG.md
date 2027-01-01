@@ -4,6 +4,14 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **Contacts Auto-Discovery & Dynamic Roster (`server.py`, `Agent_Room.html`)**:
+  - Added 1-click **Auto-Discover New Members (`POST /api/contacts/discover`)** button at the top of the Contacts tab to automatically scan online `/api/room/join` members, Web Tool Bridge agent workspaces, group members, and recent messages/DMs with case-insensitive deduplication, smart default role inference, and optional historical/hidden restore.
+  - Added `DELETE /api/profiles/{bot_id}` to cleanly remove non-core discovered members from Contacts without deleting chat history.
+  - Unified dynamic roster propagation (`getRosterIds()`) across Contacts, chat `@mention` quick-chips, Group Chat member picker, Sentinel Tuner, and Proactive Mode.
+- **Full-Disk Mode for Web AI Local Tool Bridge (`web_tool_bridge.py`, `web_bridge_extension/` v2.3.4, `server.py`, `Agent_Room.html`)**:
+  - Added optional global and per-Agent **Full-Disk Mode (`fullDiskMode`)** toggles in both Agent_Room Settings and the browser extension floating panel (bidirectional sync), granting local loopback-only current-user access across all mounted drives alongside `list_dir(path="/")` drive discovery and drive-aware prompt injection.
+  - Improved `run_command` with forced UTF-8 PowerShell output and configurable timeout (default 60s, up to 300s).
+  - Updated `web_bridge_extension/` to `v2.3.4` (including v2.3.1–v2.3.3 fixes: Claude streaming & stale-reply echo guard, quoted-marker filter & 120KB JSON cap, occurrence-indexed dedup, and 6s stuck-generating override).
 - **Universal Web AI Local Tool Bridge & Per-Agent Workspaces (`web_tool_bridge.py`, `web_bridge_extension/`, `server.py`, `Agent_Room.html`, `start_room.bat`)**:
   - Added loopback-only sandboxed local tool bridge (`127.0.0.1:8766`, zero API reverse-proxy & zero Cookie extraction) with BFS `list_dir`, dual filename+content `search_files`/`find_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `room_read`, and `room_speak`.
   - Added Chrome/Edge MV3 extension (`web_bridge_extension/` v2.3.0) supporting **10+ Web AI platforms** (DeepSeek, Yuanbao, Kimi, Qwen, Doubao, ChatGLM, ChatGPT, Claude, Gemini, Grok) with Shadow-DOM WeChat toggle UI, `<textarea>` + `contenteditable` composer support, 3-pass universal JSON extraction (CodeMirror / Shadow DOM / full-body tail fallback), and bidirectional `Agent_Room` group-chat sync.

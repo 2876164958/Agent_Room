@@ -386,6 +386,104 @@
     border-bottom: 0.5px solid var(--wx-line-light);
     letter-spacing: 0.3px;
   }
+  .discover-row {
+    display: flex;
+    align-items: center;
+    gap: 11px;
+    padding: 11px 14px;
+    background: var(--wx-surface);
+    border: none;
+    border-bottom: 0.5px solid var(--wx-line-light);
+    width: 100%;
+    text-align: left;
+    cursor: pointer;
+    font-family: inherit;
+    color: var(--wx-text);
+    transition: background 0.14s;
+  }
+  .discover-row:hover { background: var(--wx-hover); }
+  .discover-row:disabled { opacity: 0.65; cursor: wait; }
+  .discover-ico {
+    width: 38px;
+    height: 38px;
+    border-radius: 6px;
+    background: var(--wx-green);
+    color: #fff;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .discover-ico.spinning svg {
+    animation: wxSpin 0.9s linear infinite;
+  }
+  @keyframes wxSpin {
+    from { transform: rotate(0deg); }
+    to { transform: rotate(360deg); }
+  }
+  .discover-main { flex: 1; min-width: 0; }
+  .discover-title {
+    font-size: 14px;
+    font-weight: 500;
+    color: var(--wx-text);
+    line-height: 1.3;
+  }
+  .discover-sub {
+    font-size: 11.5px;
+    color: var(--wx-muted);
+    margin-top: 2px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .discover-btn-tag {
+    font-size: 11.5px;
+    font-weight: 500;
+    color: var(--wx-green);
+    background: rgba(7, 193, 96, 0.1);
+    padding: 3px 9px;
+    border-radius: 12px;
+    flex-shrink: 0;
+  }
+  .discover-banner {
+    padding: 8px 14px;
+    font-size: 12px;
+    line-height: 1.45;
+    background: rgba(7, 193, 96, 0.08);
+    color: var(--wx-text);
+    border-bottom: 0.5px solid var(--wx-line-light);
+    display: flex;
+    flex-direction: column;
+    gap: 4px;
+  }
+  .discover-banner.is-err {
+    background: rgba(250, 81, 81, 0.1);
+    color: var(--wx-red);
+  }
+  .discover-banner-actions {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .discover-mini-link {
+    background: none;
+    border: none;
+    padding: 0;
+    font-size: 11.5px;
+    color: var(--wx-green);
+    cursor: pointer;
+    font-family: inherit;
+    text-decoration: underline;
+  }
+  .discover-mini-link.muted { color: var(--wx-muted); text-decoration: none; }
+  .btn-flat.danger {
+    color: var(--wx-red);
+    border-color: rgba(250, 81, 81, 0.35);
+  }
+  .btn-flat.danger:hover {
+    background: rgba(250, 81, 81, 0.08);
+  }
 
   /* Discover & Me Rows */
   .cell-row {
@@ -2111,6 +2209,85 @@
     return getProfile(id).displayName;
   }
 
+  function getRosterIds() {
+    const out = [];
+    const seen = new Set();
+    for (const [id, base] of Object.entries(DEFAULT_PROFILES)) {
+      if (!base.showInRoster) continue;
+      seen.add(id);
+      out.push(id);
+    }
+    for (const [id, ov] of Object.entries(customProfiles || {})) {
+      const clean = String(id || '').trim();
+      if (!clean || clean === '系统' || seen.has(clean)) continue;
+      if (!ov || typeof ov !== 'object') continue;
+      if (ov.hidden) continue;
+      if (DEFAULT_PROFILES[clean] && !DEFAULT_PROFILES[clean].showInRoster && !ov.inRoster) continue;
+      if (ov.inRoster === false) continue;
+      // 仅收录明确标记为 inRoster 或已发现的非默认成员
+      if (!ov.inRoster && !ov.discovered && !ov.displayName && !ov.role) continue;
+      seen.add(clean);
+      out.push(clean);
+    }
+    return out;
+  }
+
+  let contactsDiscoverBusy = false;
+  let contactsDiscoverNotice = null; // { text, isErr, historicalSkipped, hiddenSkipped }
+
+  async function runDiscoverContacts(opts) {
+    if (contactsDiscoverBusy) return;
+    const options = opts || {};
+    contactsDiscoverBusy = true;
+    renderSidebar();
+    try {
+      const me = (nameInput.value || '坠雨').trim() || '坠雨';
+      const res = await apiFetch('/api/contacts/discover', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          owner: me,
+          recentDays: options.recentDays !== undefined ? options.recentDays : 3,
+          includeHidden: Boolean(options.includeHidden),
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok) {
+        contactsDiscoverNotice = { text: '抓取失败：' + (data.detail || res.status), isErr: true };
+        return;
+      }
+      if (data.profiles && typeof data.profiles === 'object') {
+        customProfiles = data.profiles;
+        saveProfilesCache();
+      }
+      const addedIds = Array.isArray(data.addedIds) ? data.addedIds : [];
+      const histSkipped = Array.isArray(data.historicalSkipped) ? data.historicalSkipped : [];
+      const hidSkipped = Array.isArray(data.hiddenSkipped) ? data.hiddenSkipped : [];
+      if (addedIds.length > 0) {
+        contactsDiscoverNotice = {
+          text: '已抓取 ' + addedIds.length + ' 位新成员：' + addedIds.join('、'),
+          isErr: false,
+          historicalSkipped: histSkipped,
+          hiddenSkipped: hidSkipped,
+        };
+        selectedContactId = addedIds[0];
+        refreshAllViews();
+      } else {
+        contactsDiscoverNotice = {
+          text: options.recentDays === 0 ? '通讯录已是最新，未发现更多新成员' : '暂无近期新成员，通讯录已是最新',
+          isErr: false,
+          historicalSkipped: histSkipped,
+          hiddenSkipped: hidSkipped,
+        };
+      }
+    } catch {
+      contactsDiscoverNotice = { text: '无法连接服务端，请检查本地服务是否在线', isErr: true };
+    } finally {
+      contactsDiscoverBusy = false;
+      renderSidebar();
+    }
+  }
+
   function makeAvatarNode(name, profile, extraStyle) {
     const p = profile || getProfile(name);
     const label = p.displayName || name || '?';
@@ -2413,8 +2590,7 @@
 
   function renderAtBar() {
     atBar.querySelectorAll('.at-chip').forEach((n) => n.remove());
-    for (const [id, base] of Object.entries(DEFAULT_PROFILES)) {
-      if (!base.showInRoster) continue;
+    for (const id of getRosterIds()) {
       const p = getProfile(id);
       const btn = document.createElement('button');
       btn.type = 'button';
@@ -2830,17 +3006,82 @@
 
     if (activeTab === 'contacts') {
       const me = (nameInput.value || '坠雨').trim();
-      const cap = document.createElement('div');
-      cap.className = 'section-cap';
-      cap.textContent = '工作室成员';
-      sbList.appendChild(cap);
+
+      // 顶部：一键自动抓取新成员入口（仿微信“新的朋友”风格）
+      const discBtn = document.createElement('button');
+      discBtn.type = 'button';
+      discBtn.className = 'discover-row';
+      discBtn.disabled = contactsDiscoverBusy;
+      discBtn.innerHTML =
+        '<div class="discover-ico' + (contactsDiscoverBusy ? ' spinning' : '') + '">' +
+          '<svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">' +
+            '<path d="M21 12a9 9 0 0 0-9-9 9.75 9.75 0 0 0-6.74 2.74L3 8"/>' +
+            '<path d="M3 3v5h5"/>' +
+            '<path d="M3 12a9 9 0 0 0 9 9 9.75 9.75 0 0 0 6.74-2.74L21 16"/>' +
+            '<path d="M16 16h5v5"/>' +
+          '</svg>' +
+        '</div>' +
+        '<div class="discover-main">' +
+          '<div class="discover-title">' + (contactsDiscoverBusy ? '正在扫描新成员…' : '自动抓取新成员') + '</div>' +
+          '<div class="discover-sub">从在线成员、网页桥、群聊与近期发言中发现</div>' +
+        '</div>' +
+        '<span class="discover-btn-tag">' + (contactsDiscoverBusy ? '扫描中' : '抓取') + '</span>';
+      discBtn.addEventListener('click', () => runDiscoverContacts({ recentDays: 3 }));
+      sbList.appendChild(discBtn);
+
+      if (contactsDiscoverNotice) {
+        const banner = document.createElement('div');
+        banner.className = 'discover-banner' + (contactsDiscoverNotice.isErr ? ' is-err' : '');
+        const msgDiv = document.createElement('div');
+        msgDiv.textContent = contactsDiscoverNotice.text;
+        banner.appendChild(msgDiv);
+
+        const acts = document.createElement('div');
+        acts.className = 'discover-banner-actions';
+        const hist = contactsDiscoverNotice.historicalSkipped || [];
+        const hid = contactsDiscoverNotice.hiddenSkipped || [];
+        if (hist.length > 0) {
+          const histBtn = document.createElement('button');
+          histBtn.type = 'button';
+          histBtn.className = 'discover-mini-link';
+          histBtn.textContent = '导入更早历史成员 (' + hist.length + ')';
+          histBtn.title = hist.join('、');
+          histBtn.addEventListener('click', () => runDiscoverContacts({ recentDays: 0 }));
+          acts.appendChild(histBtn);
+        }
+        if (hid.length > 0) {
+          const hidBtn = document.createElement('button');
+          hidBtn.type = 'button';
+          hidBtn.className = 'discover-mini-link';
+          hidBtn.textContent = '恢复已移除 (' + hid.length + ')';
+          hidBtn.title = hid.join('、');
+          hidBtn.addEventListener('click', () => runDiscoverContacts({ recentDays: 0, includeHidden: true }));
+          acts.appendChild(hidBtn);
+        }
+        const closeNotice = document.createElement('button');
+        closeNotice.type = 'button';
+        closeNotice.className = 'discover-mini-link muted';
+        closeNotice.textContent = '收起';
+        closeNotice.addEventListener('click', () => {
+          contactsDiscoverNotice = null;
+          renderSidebar();
+        });
+        acts.appendChild(closeNotice);
+        banner.appendChild(acts);
+        sbList.appendChild(banner);
+      }
 
       const seen = new Set();
-      const rosterIds = Object.entries(DEFAULT_PROFILES).filter(([, p]) => p.showInRoster).map(([id]) => id);
+      const rosterIds = getRosterIds();
       if (!rosterIds.includes(me)) rosterIds.unshift(me);
       if (!selectedContactId || !rosterIds.includes(selectedContactId)) {
         selectedContactId = rosterIds[0] || me;
       }
+
+      const cap = document.createElement('div');
+      cap.className = 'section-cap';
+      cap.textContent = '工作室与已收录成员 (' + rosterIds.length + ')';
+      sbList.appendChild(cap);
 
       for (const id of rosterIds) {
         if (seen.has(id)) continue;
@@ -3268,6 +3509,32 @@
       });
 
       actRow.append(dmBtn, atBtn, fltBtn);
+      if (!DEFAULT_PROFILES[id]) {
+        const rmBtn = document.createElement('button');
+        rmBtn.type = 'button';
+        rmBtn.className = 'btn-flat danger';
+        rmBtn.textContent = '移出通讯录';
+        rmBtn.addEventListener('click', async () => {
+          if (!confirm('将「' + getDisplayName(id) + '」移出通讯录？（聊天记录不会被删除，日后也可在抓取栏恢复）')) return;
+          try {
+            const res = await apiFetch('/api/profiles/' + encodeURIComponent(id), { method: 'DELETE' });
+            const data = await res.json().catch(() => ({}));
+            if (!res.ok) {
+              setDetailStatus('移出失败：' + (data.detail || res.status), true);
+              return;
+            }
+            if (data.profiles) {
+              customProfiles = data.profiles;
+              saveProfilesCache();
+            }
+            selectedContactId = getRosterIds()[0] || me;
+            refreshAllViews();
+          } catch {
+            setDetailStatus('移出失败：无法连接服务端', true);
+          }
+        });
+        actRow.appendChild(rmBtn);
+      }
       canvas.appendChild(actRow);
     }
 
@@ -4187,6 +4454,7 @@
               allowRunCommand: cfg.allowRunCommand !== false,
               readOnly: false,
               autoApprove: Boolean(cfg.autoApprove),
+              fullDiskMode: Boolean(cfg.fullDiskMode),
               note: '',
             },
           };
@@ -4237,6 +4505,12 @@
             srcBadge.className = acDirs.length ? 'badge-proactive' : 'badge-suffix';
             srcBadge.textContent = acDirs.length ? '独立工作区' : '继承全局';
             left.append(titleEl, srcBadge);
+            if (ac.fullDiskMode) {
+              const fdB = document.createElement('span');
+              fdB.style.cssText = 'font-size:11px;padding:1px 6px;border-radius:4px;background:#FFF1F0;color:#CF1322;border:1px solid #FFA39E;font-weight:500;';
+              fdB.textContent = '全盘模式';
+              left.appendChild(fdB);
+            }
             if (ac.readOnly) {
               const roB = document.createElement('span');
               roB.className = 'badge-suffix';
@@ -4275,6 +4549,7 @@
                   allowRunCommand: ac.allowRunCommand !== false,
                   readOnly: Boolean(ac.readOnly),
                   autoApprove: Boolean(ac.autoApprove),
+                  fullDiskMode: Boolean(ac.fullDiskMode),
                   note: ac.note || '',
                   ...partial,
                 },
@@ -4302,6 +4577,12 @@
               permGrid.appendChild(l);
             }
 
+            addPermLine(
+              '全盘模式（完整本机权限）',
+              '开启后该网页 Agent 拥有与本地终端/本地 AI 同等的当前用户全盘读写与命令权限（相对路径仍落在上方首选目录；仅限本机 127.0.0.1 回环，如需人工确认可关闭「无审批模式」）',
+              Boolean(ac.fullDiskMode),
+              (v) => patchThisAgent({ fullDiskMode: v }, '已为「' + agName + '」' + (v ? '开启全盘模式（完整本机权限）' : '关闭全盘模式，恢复白名单隔离'))
+            );
             addPermLine(
               '无审批模式（免弹窗自动执行）',
               '开启后，该网页 Agent 写文件、改代码、跑命令直接放行，无需在浏览器浮窗点确认（仍严格限制在上方工作区内）',
@@ -4342,6 +4623,18 @@
           '请至少添加一个有效目录'
         ));
         gCard.appendChild(gDirsRow);
+
+        const gFullDiskRow = document.createElement('div');
+        gFullDiskRow.className = 'set-row';
+        gFullDiskRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">全局默认：全盘模式' + (cfg.fullDiskMode ? ' <span style="font-size:11px;padding:1px 6px;border-radius:4px;background:#FFF1F0;color:#CF1322;border:1px solid #FFA39E;font-weight:500;vertical-align:middle;">已开启</span>' : '') + '</div>' +
+            '<div class="set-desc">开启后未单独配置的网页 Agent 拥有与本地终端/本地 AI 同等的当前用户全盘读写与命令权限（相对路径仍基于上方首选目录；仅限本机 127.0.0.1 回环，如需每次确认可关闭无审批模式）</div>' +
+          '</div>';
+        gFullDiskRow.appendChild(makeWxSwitch(Boolean(cfg.fullDiskMode), (v) => {
+          commitWebBridge({ fullDiskMode: v }, v ? '已开启全局全盘模式（完整本机权限）' : '已关闭全局全盘模式，恢复目录白名单隔离');
+        }).el);
+        gCard.appendChild(gFullDiskRow);
 
         const gAutoRow = document.createElement('div');
         gAutoRow.className = 'set-row';
@@ -4839,7 +5132,8 @@
     // ----- 1. SENTINELS TUNER -----
     if (activeSettingsSection === 'sentinels') {
       const sentinelsMap = appSettings.sentinels || {};
-      const botIds = [...new Set([...DEFAULT_SENTINEL_BOTS, ...Object.keys(sentinelsMap)])];
+      const meId = (nameInput.value || '坠雨').trim();
+      const botIds = [...new Set([...DEFAULT_SENTINEL_BOTS, ...getRosterIds().filter((id) => id !== meId), ...Object.keys(sentinelsMap)])];
       if (!selectedSentinelBot || !botIds.includes(selectedSentinelBot)) {
         selectedSentinelBot = botIds[0] || '零重力喵';
       }
@@ -5552,7 +5846,8 @@
         wrap.innerHTML = '';
         const pr = st.proactive || appSettings.proactive || {};
         const botsRt = st.bots || {};
-        const botIds = [...new Set([...DEFAULT_SENTINEL_BOTS, ...Object.keys(botsRt)])];
+        const meId = (nameInput.value || '坠雨').trim();
+        const botIds = [...new Set([...DEFAULT_SENTINEL_BOTS, ...getRosterIds().filter((id) => id !== meId), ...Object.keys(botsRt)])];
         if (!selectedProactiveBot || !botIds.includes(selectedProactiveBot)) {
           selectedProactiveBot = botIds[0] || '零重力喵';
         }
@@ -6367,7 +6662,7 @@
     groupMemberChecks.innerHTML = '';
 
     const me = (nameInput.value || '坠雨').trim();
-    const rosterNames = Object.entries(DEFAULT_PROFILES).filter(([, p]) => p.showInRoster).map(([n]) => n);
+    const rosterNames = getRosterIds();
     const currentSet = new Set(isManage ? (activeGroup.members || []) : [me]);
     const extraKnown = isManage ? (activeGroup.members || []).filter((n) => !rosterNames.includes(n)) : [];
     const allChoices = [...new Set([...rosterNames, ...extraKnown])];

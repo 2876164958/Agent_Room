@@ -62,6 +62,35 @@ SERVER_HOST = "127.0.0.1"
 SERVER_PORT = 8765
 
 DEFAULT_SENTINEL_BOTS = ["零重力喵", "Kimi", "肥鱼工程师", "豆包", "画基米", "拾"]
+DISCOVER_IGNORED_NAMES = {"系统", "system", "所有人", "全体", "all", "anonymous", "策划"}
+WEB_AI_NAME_HINTS = (
+    "chatgpt", "gpt", "claude", "deepseek", "gemini", "grok",
+    "元宝", "千问", "qwen", "智谱", "清言", "网页", "web",
+)
+
+
+def _roster_profile_bots(profiles: dict, owner_id: str) -> set[str]:
+    out: set[str] = set()
+    if not isinstance(profiles, dict):
+        return out
+    for k, v in profiles.items():
+        cid = str(k or "").strip()
+        if not cid or cid == owner_id or cid.lower() in DISCOVER_IGNORED_NAMES:
+            continue
+        if isinstance(v, dict) and v.get("inRoster") and not v.get("hidden"):
+            out.add(cid)
+    return out
+
+
+def _infer_discovered_role(name: str, sources: set[str]) -> str:
+    low = name.lower()
+    if "bridge" in sources or any(h in low for h in WEB_AI_NAME_HINTS):
+        return "网页 AI"
+    if "online" in sources:
+        return "在线成员"
+    if "group" in sources:
+        return "群聊成员"
+    return "新成员"
 
 # 名字认领登记簿：超过 6 小时未活动的名字视为释放（防止客户端退出后占着名字不放）
 MEMBER_TTL_SECONDS = 6 * 3600
@@ -684,7 +713,15 @@ class ProfileUpdateIn(BaseModel):
     suffix: str | None = Field(default=None, max_length=40)
     avatar: str | None = Field(default=None, max_length=1000)
     proactive: bool | None = Field(default=None)
+    inRoster: bool | None = Field(default=None)
+    hidden: bool | None = Field(default=None)
     resetAvatar: bool = Field(default=False)
+
+
+class DiscoverContactsIn(BaseModel):
+    owner: str = Field(default="坠雨", max_length=60)
+    recentDays: int = Field(default=3, ge=0, le=3650)
+    includeHidden: bool = Field(default=False)
 
 
 class AvatarUploadIn(BaseModel):
@@ -1085,7 +1122,12 @@ def _evaluate_message_proactive_unlocked(msg: dict) -> list[dict]:
         return []
 
     owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip() or "坠雨"
-    known_bots = set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys())
+    known_bots = (
+        set(DEFAULT_SENTINEL_BOTS)
+        | set((settings.get("sentinels") or {}).keys())
+        | set((pr_cfg.get("bots") or {}).keys())
+        | _roster_profile_bots(profiles, owner_id)
+    )
     known_bots.discard(owner_id)
     sender_is_bot = sender in known_bots
 
@@ -1218,7 +1260,12 @@ def _run_proactive_periodic_tick() -> None:
         now_ts = time.time()
         today = datetime.now().strftime("%Y-%m-%d")
         owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip() or "坠雨"
-        known_bots = set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys())
+        known_bots = (
+            set(DEFAULT_SENTINEL_BOTS)
+            | set((settings.get("sentinels") or {}).keys())
+            | set((pr_cfg.get("bots") or {}).keys())
+            | _roster_profile_bots(profiles, owner_id)
+        )
         known_bots.discard(owner_id)
 
         last_human = float(state.get("lastHumanMsgTs") or 0.0)
@@ -1769,10 +1816,197 @@ def update_profile(bot_id: str, payload: ProfileUpdateIn):
                 cur.pop("avatar", None)
         if payload.proactive is not None:
             cur["proactive"] = bool(payload.proactive)
+        if payload.inRoster is not None:
+            cur["inRoster"] = bool(payload.inRoster)
+        if payload.hidden is not None:
+            cur["hidden"] = bool(payload.hidden)
         cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
         profiles[key] = cur
         _write_profiles_unlocked(profiles)
     return {"ok": True, "id": key, "profile": cur, "profiles": profiles}
+
+
+@app.delete("/api/profiles/{bot_id}")
+def remove_contact_profile(bot_id: str):
+    """将自定义/自动抓取的成员移出通讯录（标记 hidden，避免下次自动抓取立即重复拉回）。"""
+    key = bot_id.strip()
+    if not key or len(key) > 100:
+        raise HTTPException(status_code=400, detail="非法成员 ID")
+    if key in DEFAULT_SENTINEL_BOTS:
+        raise HTTPException(status_code=400, detail="内置核心成员不可移出通讯录")
+    with file_lock():
+        profiles = _read_profiles_unlocked()
+        cur = dict(profiles.get(key) or {})
+        cur["inRoster"] = False
+        cur["hidden"] = True
+        cur["updated_at"] = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        profiles[key] = cur
+        _write_profiles_unlocked(profiles)
+    return {"ok": True, "id": key, "profiles": profiles}
+
+
+@app.post("/api/contacts/discover")
+def discover_contacts(payload: DiscoverContactsIn | None = None):
+    """自动扫描在线成员、群聊成员、网页工具桥工作区与近期发言记录，抓取新成员写入通讯录。"""
+    from datetime import timedelta
+
+    req = payload or DiscoverContactsIn()
+    owner = (req.owner or "坠雨").strip() or "坠雨"
+    recent_days = int(req.recentDays)
+    include_hidden = bool(req.includeHidden)
+
+    ignored_lower = {n.lower() for n in DISCOVER_IGNORED_NAMES}
+    ignored_lower.add(owner.lower())
+
+    with file_lock():
+        profiles = _read_profiles_unlocked()
+        active_members = _prune_members_unlocked()
+        groups = _read_groups_unlocked()
+        messages = _read_unlocked()
+
+        bridge_agents: list[str] = []
+        if WEB_BRIDGE_CFG_FILE.exists():
+            try:
+                bcfg = json.loads(WEB_BRIDGE_CFG_FILE.read_text(encoding="utf-8") or "{}")
+                if isinstance(bcfg, dict) and isinstance(bcfg.get("agentWorkspaces"), dict):
+                    bridge_agents = [str(k).strip() for k in bcfg["agentWorkspaces"].keys() if str(k).strip()]
+            except (json.JSONDecodeError, OSError):
+                bridge_agents = []
+
+        # 已在通讯录中的成员（大小写不敏感去重，避免 kimi / Kimi 重复）
+        known_lower = {b.lower() for b in DEFAULT_SENTINEL_BOTS}
+        for k, v in profiles.items():
+            cid = str(k or "").strip()
+            if not cid:
+                continue
+            if isinstance(v, dict) and v.get("inRoster") and not v.get("hidden"):
+                known_lower.add(cid.lower())
+
+        def _parse_ts(ts_str: str) -> datetime | None:
+            s = str(ts_str or "").strip()
+            if not s:
+                return None
+            for fmt in ("%Y-%m-%d %H:%M:%S", "%Y-%m-%d %H:%M"):
+                try:
+                    return datetime.strptime(s[:len(fmt) + 2].strip(), fmt)
+                except ValueError:
+                    continue
+            return None
+
+        now_dt = datetime.now()
+        latest_msg_dt = now_dt
+        for m in messages[-50:]:
+            dt = _parse_ts(m.get("timestamp", ""))
+            if dt and dt > latest_msg_dt:
+                latest_msg_dt = dt
+        cutoff_dt = (latest_msg_dt - timedelta(days=recent_days)) if recent_days > 0 else None
+
+        # key: lower_name -> candidate info
+        cands: dict[str, dict] = {}
+
+        def _touch(raw_name: str, source: str, ts_str: str = "", is_recent: bool = True, priority: int = 1):
+            nm = str(raw_name or "").strip()
+            if not nm or len(nm) > 60:
+                return
+            low = nm.lower()
+            if low in ignored_lower or low in known_lower:
+                return
+            info = cands.get(low)
+            if not info:
+                info = {
+                    "id": nm,
+                    "priority": priority,
+                    "sources": set(),
+                    "last_ts": "",
+                    "msg_count": 0,
+                    "recent": False,
+                }
+                cands[low] = info
+            elif priority > info["priority"]:
+                info["id"] = nm
+                info["priority"] = priority
+            info["sources"].add(source)
+            if is_recent:
+                info["recent"] = True
+            if ts_str and ts_str > info["last_ts"]:
+                info["last_ts"] = ts_str
+            if source == "chat":
+                info["msg_count"] += 1
+
+        # 1. 当前在线 / 活跃登记的 MCP 或房间成员
+        for entry in active_members.values():
+            if isinstance(entry, dict) and entry.get("name"):
+                _touch(entry["name"], "online", is_recent=True, priority=4)
+
+        # 2. 网页 AI 工具桥已配置工作区的 Agent
+        for bname in bridge_agents:
+            _touch(bname, "bridge", is_recent=True, priority=4)
+
+        # 3. 群聊成员
+        for g in groups:
+            for mname in (g.get("members") or []):
+                _touch(mname, "group", ts_str=str(g.get("created_at") or ""), is_recent=True, priority=3)
+
+        # 4. 聊天记录中的发言者与私聊对象
+        for m in messages:
+            ts_str = str(m.get("timestamp") or "")
+            dt = _parse_ts(ts_str)
+            is_rec = True if (cutoff_dt is None or dt is None or dt >= cutoff_dt) else False
+            sender = (m.get("name") or "").strip()
+            if sender:
+                _touch(sender, "chat", ts_str=ts_str, is_recent=is_rec, priority=2)
+            to_u = (m.get("to") or "").strip()
+            if to_u:
+                _touch(to_u, "dm", ts_str=ts_str, is_recent=is_rec, priority=1)
+
+        now_str = now_dt.strftime("%Y-%m-%d %H:%M:%S")
+        added: list[dict] = []
+        historical_skipped: list[str] = []
+        hidden_skipped: list[str] = []
+
+        ordered_cands = sorted(
+            cands.values(),
+            key=lambda x: (1 if ("online" in x["sources"] or "bridge" in x["sources"]) else 0, x["last_ts"], x["msg_count"]),
+            reverse=True,
+        )
+
+        for info in ordered_cands:
+            cid = info["id"]
+            existing = profiles.get(cid)
+            if isinstance(existing, dict) and existing.get("hidden") and not include_hidden:
+                hidden_skipped.append(cid)
+                continue
+            if recent_days > 0 and not info["recent"]:
+                historical_skipped.append(cid)
+                continue
+            cur = dict(existing or {})
+            if not str(cur.get("role") or "").strip():
+                cur["role"] = _infer_discovered_role(cid, info["sources"])
+            cur["inRoster"] = True
+            cur["hidden"] = False
+            cur["discovered"] = True
+            if not cur.get("discovered_at"):
+                cur["discovered_at"] = now_str
+            cur["updated_at"] = now_str
+            profiles[cid] = cur
+            added.append({
+                "id": cid,
+                "role": cur["role"],
+                "sources": sorted(info["sources"]),
+                "last_ts": info["last_ts"],
+            })
+
+        if added:
+            _write_profiles_unlocked(profiles)
+
+    return {
+        "ok": True,
+        "added": added,
+        "addedIds": [a["id"] for a in added],
+        "historicalSkipped": historical_skipped,
+        "hiddenSkipped": hidden_skipped,
+        "profiles": profiles,
+    }
 
 
 @app.post("/api/profiles/{bot_id}/avatar")
@@ -2044,8 +2278,13 @@ def proactive_status():
         state = _read_proactive_state_unlocked()
     now_ts = time.time()
     today = datetime.now().strftime("%Y-%m-%d")
-    bot_ids = sorted(set(DEFAULT_SENTINEL_BOTS) | set((settings.get("sentinels") or {}).keys()) | set((pr_cfg.get("bots") or {}).keys()))
     owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip()
+    bot_ids = sorted(
+        set(DEFAULT_SENTINEL_BOTS)
+        | set((settings.get("sentinels") or {}).keys())
+        | set((pr_cfg.get("bots") or {}).keys())
+        | _roster_profile_bots(profiles, owner_id)
+    )
     bot_ids = [b for b in bot_ids if b != owner_id]
     bot_runtime = {}
     for bid in bot_ids:
@@ -2362,6 +2601,7 @@ class WebBridgeConfigIn(BaseModel):
     allowedDirs: list[str] | None = None
     allowRunCommand: bool | None = None
     autoApprove: bool | None = None
+    fullDiskMode: bool | None = None
     maxOutputChars: int | None = Field(default=None, ge=1000, le=60000)
     agentWorkspaces: dict | None = None
 
@@ -2387,6 +2627,7 @@ def _read_web_bridge_cfg_unlocked() -> dict:
         "roomServer": f"http://127.0.0.1:{SERVER_PORT}",
         "allowRunCommand": True,
         "autoApprove": False,
+        "fullDiskMode": False,
         "maxOutputChars": 12000,
         "agentWorkspaces": {},
     }
@@ -2399,6 +2640,7 @@ def _read_web_bridge_cfg_unlocked() -> dict:
             pass
     default["allowedDirs"] = _normalize_wb_dirs(default.get("allowedDirs")) or [str(BASE_DIR)]
     default["autoApprove"] = bool(default.get("autoApprove", False))
+    default["fullDiskMode"] = bool(default.get("fullDiskMode", False))
     clean_agents: dict[str, dict] = {}
     raw_agents = default.get("agentWorkspaces")
     if isinstance(raw_agents, dict):
@@ -2411,6 +2653,7 @@ def _read_web_bridge_cfg_unlocked() -> dict:
                 "allowRunCommand": bool(v.get("allowRunCommand", default.get("allowRunCommand", True))),
                 "readOnly": bool(v.get("readOnly", False)),
                 "autoApprove": bool(v.get("autoApprove", default.get("autoApprove", False))),
+                "fullDiskMode": bool(v.get("fullDiskMode", default.get("fullDiskMode", False))),
                 "note": str(v.get("note") or "").strip()[:120],
             }
     default["agentWorkspaces"] = clean_agents
@@ -2496,6 +2739,8 @@ def web_bridge_update_config(payload: WebBridgeConfigIn):
             cfg["allowRunCommand"] = bool(payload.allowRunCommand)
         if payload.autoApprove is not None:
             cfg["autoApprove"] = bool(payload.autoApprove)
+        if payload.fullDiskMode is not None:
+            cfg["fullDiskMode"] = bool(payload.fullDiskMode)
         if payload.maxOutputChars is not None:
             cfg["maxOutputChars"] = int(payload.maxOutputChars)
         if payload.agentWorkspaces is not None:
@@ -2520,6 +2765,7 @@ def web_bridge_update_config(payload: WebBridgeConfigIn):
                     "allowRunCommand": bool(v.get("allowRunCommand", cfg.get("allowRunCommand", True))),
                     "readOnly": bool(v.get("readOnly", False)),
                     "autoApprove": bool(v.get("autoApprove", cfg.get("autoApprove", False))),
+                    "fullDiskMode": bool(v.get("fullDiskMode", cfg.get("fullDiskMode", False))),
                     "note": str(v.get("note") or "").strip()[:120],
                 }
             cfg["agentWorkspaces"] = next_agents

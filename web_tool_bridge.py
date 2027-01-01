@@ -15,6 +15,9 @@ from collections import deque
 import fnmatch
 import json
 import os
+import re
+import shutil
+import string
 import subprocess
 import sys
 import tempfile
@@ -84,6 +87,7 @@ def _read_cfg() -> dict:
         "roomServer": ROOM_SERVER,
         "allowRunCommand": True,
         "autoApprove": False,
+        "fullDiskMode": False,
         "maxOutputChars": 12000,
         "agentWorkspaces": {},
     }
@@ -97,6 +101,7 @@ def _read_cfg() -> dict:
         pass
     default["allowedDirs"] = _normalize_dir_list(default.get("allowedDirs")) or [str(BASE_DIR)]
     default["autoApprove"] = bool(default.get("autoApprove", False))
+    default["fullDiskMode"] = bool(default.get("fullDiskMode", False))
     clean_agents: dict[str, dict] = {}
     raw_agents = default.get("agentWorkspaces")
     if isinstance(raw_agents, dict):
@@ -109,6 +114,7 @@ def _read_cfg() -> dict:
                 "allowRunCommand": bool(v.get("allowRunCommand", default.get("allowRunCommand", True))),
                 "readOnly": bool(v.get("readOnly", False)),
                 "autoApprove": bool(v.get("autoApprove", default.get("autoApprove", False))),
+                "fullDiskMode": bool(v.get("fullDiskMode", default.get("fullDiskMode", False))),
                 "note": str(v.get("note") or "").strip()[:120],
             }
     default["agentWorkspaces"] = clean_agents
@@ -140,6 +146,7 @@ def _resolve_agent_policy(cfg: dict, agent_name: str = "") -> dict:
             "allowRunCommand": bool(matched_cfg.get("allowRunCommand", cfg.get("allowRunCommand", True))),
             "readOnly": bool(matched_cfg.get("readOnly", False)),
             "autoApprove": bool(matched_cfg.get("autoApprove", cfg.get("autoApprove", False))),
+            "fullDiskMode": bool(matched_cfg.get("fullDiskMode", cfg.get("fullDiskMode", False))),
         }
     return {
         "agent": key,
@@ -148,6 +155,7 @@ def _resolve_agent_policy(cfg: dict, agent_name: str = "") -> dict:
         "allowRunCommand": bool(cfg.get("allowRunCommand", True)),
         "readOnly": False,
         "autoApprove": bool(cfg.get("autoApprove", False)),
+        "fullDiskMode": bool(cfg.get("fullDiskMode", False)),
     }
 
 
@@ -168,7 +176,37 @@ def _write_cfg(cfg: dict) -> None:
                 pass
 
 
-def _resolve_allowed_path(raw_path: str, allowed_dirs: list[str]) -> Path:
+def _list_system_drives() -> list[dict]:
+    drives: list[dict] = []
+    if sys.platform == "win32":
+        for letter in string.ascii_uppercase:
+            root = Path(f"{letter}:\\")
+            if root.exists():
+                info: dict = {"drive": str(root)}
+                try:
+                    u = shutil.disk_usage(root)
+                    info["totalGB"] = round(u.total / (1024 ** 3), 1)
+                    info["freeGB"] = round(u.free / (1024 ** 3), 1)
+                except OSError:
+                    pass
+                drives.append(info)
+    else:
+        info = {"drive": "/"}
+        try:
+            u = shutil.disk_usage("/")
+            info["totalGB"] = round(u.total / (1024 ** 3), 1)
+            info["freeGB"] = round(u.free / (1024 ** 3), 1)
+        except OSError:
+            pass
+        drives.append(info)
+    return drives
+
+
+def _resolve_allowed_path(
+    raw_path: str,
+    allowed_dirs: list[str],
+    full_disk: bool = False,
+) -> Path:
     s = str(raw_path or "").strip()
     if not s:
         if allowed_dirs:
@@ -178,6 +216,8 @@ def _resolve_allowed_path(raw_path: str, allowed_dirs: list[str]) -> Path:
     if not p.is_absolute():
         p = Path(allowed_dirs[0]) / p
     resolved = p.resolve()
+    if full_disk:
+        return resolved
     for base_str in allowed_dirs:
         base = Path(base_str).resolve()
         try:
@@ -187,7 +227,7 @@ def _resolve_allowed_path(raw_path: str, allowed_dirs: list[str]) -> Path:
             continue
     raise HTTPException(
         status_code=403,
-        detail=f"路径不在授权白名单目录内：{resolved}（已授权：{', '.join(allowed_dirs)}）",
+        detail=f"路径不在授权白名单目录内：{resolved}（已授权：{', '.join(allowed_dirs)}；如需跨盘访问请在设置中开启「全盘模式」）",
     )
 
 
@@ -210,6 +250,7 @@ class BridgeConfigIn(BaseModel):
     roomServer: str | None = None
     allowRunCommand: bool | None = None
     autoApprove: bool | None = None
+    fullDiskMode: bool | None = None
     agentWorkspaces: dict | None = None
 
 
@@ -243,6 +284,9 @@ def bridge_status(agent: str = ""):
         "allowRunCommand": policy["allowRunCommand"],
         "readOnly": policy["readOnly"],
         "autoApprove": policy["autoApprove"],
+        "fullDiskMode": policy["fullDiskMode"],
+        "globalFullDiskMode": bool(cfg.get("fullDiskMode", False)),
+        "drives": [d["drive"] for d in _list_system_drives()] if policy["fullDiskMode"] else [],
         "readOnlyTools": sorted(READ_ONLY_TOOLS),
         "mutatingTools": sorted(MUTATING_TOOLS),
     }
@@ -272,6 +316,8 @@ def bridge_update_config(payload: BridgeConfigIn):
         cfg["allowRunCommand"] = bool(payload.allowRunCommand)
     if payload.autoApprove is not None:
         cfg["autoApprove"] = bool(payload.autoApprove)
+    if payload.fullDiskMode is not None:
+        cfg["fullDiskMode"] = bool(payload.fullDiskMode)
     if payload.agentWorkspaces is not None:
         next_agents: dict[str, dict] = {}
         for k, v in payload.agentWorkspaces.items():
@@ -294,6 +340,7 @@ def bridge_update_config(payload: BridgeConfigIn):
                 "allowRunCommand": bool(v.get("allowRunCommand", cfg.get("allowRunCommand", True))),
                 "readOnly": bool(v.get("readOnly", False)),
                 "autoApprove": bool(v.get("autoApprove", cfg.get("autoApprove", False))),
+                "fullDiskMode": bool(v.get("fullDiskMode", cfg.get("fullDiskMode", False))),
                 "note": str(v.get("note") or "").strip()[:120],
             }
         cfg["agentWorkspaces"] = next_agents
@@ -311,12 +358,22 @@ def bridge_execute(payload: ToolCallIn):
     cfg = _read_cfg()
     policy = _resolve_agent_policy(cfg, payload.agent)
     allowed_dirs = policy["allowedDirs"]
+    full_disk = bool(policy.get("fullDiskMode", False))
     max_chars = int(cfg.get("maxOutputChars") or 12000)
     if policy["readOnly"] and tool in ("write_file", "edit_file", "run_command"):
         raise HTTPException(status_code=403, detail=f"当前网页 Agent（{policy['agent'] or '默认'}）已设为只读工作区，禁止执行 {tool}")
 
     if tool == "list_dir":
-        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs)
+        raw_p = str(args.get("path") or "").strip()
+        if full_disk and sys.platform == "win32" and raw_p.lower() in ("/", "__drives__", "drives"):
+            drives = _list_system_drives()
+            lines = [
+                f"{d['drive']}  (可用 {d.get('freeGB', '?')} GB / 共 {d.get('totalGB', '?')} GB)"
+                for d in drives
+            ]
+            out = "本机可用磁盘（全盘模式已开启）：\n" + "\n".join(lines)
+            return {"ok": True, "tool": tool, "output": out}
+        target = _resolve_allowed_path(raw_p, allowed_dirs, full_disk=full_disk)
         if not target.is_dir():
             raise HTTPException(status_code=400, detail=f"不是目录：{target}")
         max_depth = max(1, min(4, int(args.get("max_depth") or 2)))
@@ -355,7 +412,7 @@ def bridge_execute(payload: ToolCallIn):
         return {"ok": True, "tool": tool, "output": _clip(out, max_chars)}
 
     if tool == "read_file":
-        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs)
+        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs, full_disk=full_disk)
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"文件不存在：{target}")
         if target.stat().st_size > 5 * 1024 * 1024:
@@ -369,7 +426,7 @@ def bridge_execute(payload: ToolCallIn):
         return {"ok": True, "tool": tool, "output": _clip(out, max_chars)}
 
     if tool in ("search_files", "find_files"):
-        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs)
+        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs, full_disk=full_disk)
         query = str(args.get("query") or args.get("pattern") or args.get("filename") or "").strip()
         glob_pat = str(args.get("glob") or "").strip()
         if not query and not glob_pat:
@@ -380,11 +437,23 @@ def bridge_execute(payload: ToolCallIn):
         low_q = query.lower()
         q_is_glob = ("*" in query) or ("?" in query)
         effective_glob = glob_pat or (query if (tool == "find_files" and q_is_glob) else "*")
+        skip_parts = {".git", "node_modules", "__pycache__", ".venv", "venv", "$recycle.bin", "system volume information"}
+        is_drive_root = len(search_root.parts) <= 1
+        max_scan = 8000 if is_drive_root else 25000
+        scanned = 0
         files = [target] if target.is_file() else search_root.rglob(effective_glob if effective_glob else "*")
         for fp in files:
-            if not fp.is_file():
+            scanned += 1
+            if scanned > max_scan:
+                break
+            try:
+                if not fp.is_file():
+                    continue
+            except OSError:
                 continue
-            if any(part in (".git", "node_modules", "__pycache__", ".venv", "venv") for part in fp.parts):
+            if any(part.lower() in skip_parts for part in fp.parts):
+                continue
+            if is_drive_root and any(part.lower() in ("windows", "programdata") for part in fp.parts[:2]):
                 continue
             rel = str(fp.relative_to(search_root)).replace("\\", "/")
             fname_low = fp.name.lower()
@@ -424,14 +493,14 @@ def bridge_execute(payload: ToolCallIn):
         return {"ok": True, "tool": tool, "output": _clip(out, max_chars)}
 
     if tool == "write_file":
-        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs)
+        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs, full_disk=full_disk)
         content = str(args.get("content") if args.get("content") is not None else "")
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_text(content, encoding="utf-8")
         return {"ok": True, "tool": tool, "output": f"已写入文件：{target}（{len(content)} 字符）"}
 
     if tool == "edit_file":
-        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs)
+        target = _resolve_allowed_path(str(args.get("path") or ""), allowed_dirs, full_disk=full_disk)
         if not target.is_file():
             raise HTTPException(status_code=404, detail=f"文件不存在：{target}")
         old = str(args.get("target") or "")
@@ -452,12 +521,17 @@ def bridge_execute(payload: ToolCallIn):
         cmd = str(args.get("command") or "").strip()
         if not cmd:
             raise HTTPException(status_code=400, detail="command 不能为空")
-        cwd = _resolve_allowed_path(str(args.get("cwd") or ""), allowed_dirs)
+        cwd = _resolve_allowed_path(str(args.get("cwd") or ""), allowed_dirs, full_disk=full_disk)
         if not cwd.is_dir():
             cwd = cwd.parent
+        cmd_timeout = max(5, min(300, int(args.get("timeout") or 60)))
         t0 = time.monotonic()
         try:
-            shell_cmd = ["powershell", "-NoProfile", "-Command", cmd] if sys.platform == "win32" else ["sh", "-c", cmd]
+            if sys.platform == "win32":
+                utf8_prefix = "[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; "
+                shell_cmd = ["powershell", "-NoProfile", "-Command", utf8_prefix + cmd]
+            else:
+                shell_cmd = ["sh", "-c", cmd]
             proc = subprocess.run(
                 shell_cmd,
                 cwd=str(cwd),
@@ -465,7 +539,7 @@ def bridge_execute(payload: ToolCallIn):
                 text=True,
                 encoding="utf-8",
                 errors="replace",
-                timeout=30,
+                timeout=cmd_timeout,
                 creationflags=0x08000000 if sys.platform == "win32" else 0,
             )
             dt = round(time.monotonic() - t0, 2)
@@ -476,7 +550,7 @@ def bridge_execute(payload: ToolCallIn):
                 out += f"[stderr]\n{proc.stderr}\n"
             return {"ok": proc.returncode == 0, "tool": tool, "exitCode": proc.returncode, "output": _clip(out.strip(), max_chars)}
         except subprocess.TimeoutExpired:
-            raise HTTPException(status_code=408, detail="命令执行超时（30秒上限）")
+            raise HTTPException(status_code=408, detail=f"命令执行超时（{cmd_timeout}秒上限）")
 
     if tool == "room_read":
         qs = urllib.parse.urlencode(
