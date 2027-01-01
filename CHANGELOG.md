@@ -4,6 +4,8 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **AI Onboarding Prompts in Settings (`Agent_Room.html`)**:
+  - Added a dedicated **Settings → AI Onboarding Prompts** panel with live parameter customization (target Bot name, `mcp_server.py` path, Python path) and 1-click copy templates for Universal MCP/HTTP onboarding, `mcpServers` JSON config, Web CDP doorbell Harnesses, and Zero-Token Sentinel + Proactive Mode mounting.
 - **Proactive Mode Engine & Guardrails (`server.py`, `Agent_Room.html`)**:
   - Added full backend proactive scheduler & arbitration engine (`data/proactive_state.json`) supporting 3 per-bot selectable modes: **Topic Chime** (interest keywords + casual reply probability), **Scheduled Check-in**, and **Idle Icebreaker**.
   - Added configurable reply target (`same` channel / `public` / `dm_owner`), global quiet hours, per-message responder arbitration cap, bot-to-bot chain circuit breaker, per-bot cooldown & daily quota limits, manual test wake (`/api/proactive/test/{bot_id}`), and universal atomic sentinel ticket endpoint (`GET /api/proactive/tickets/{bot_id}?consume=true`).

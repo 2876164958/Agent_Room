@@ -90,7 +90,8 @@
   body.theme-dark .bot-pill { background: #252525; border-color: #353535; color: #D8D8D8; }
   body.theme-dark .bot-pill.active { background: rgba(7, 193, 96, 0.14); border-color: var(--wx-green); color: #FFFFFF; }
   body.theme-dark .test-box,
-  body.theme-dark .code-copy-box { background: #1C1C1C; border-color: #333333; }
+  body.theme-dark .code-copy-box,
+  body.theme-dark .prompt-area { background: #1C1C1C; border-color: #333333; color: #DFDFDF; }
 
   * { box-sizing: border-box; margin: 0; padding: 0; -webkit-tap-highlight-color: transparent; }
   html, body { height: 100%; height: 100dvh; overflow: hidden; }
@@ -1508,6 +1509,21 @@
     white-space: pre-wrap;
     word-break: break-all;
   }
+  .prompt-area {
+    width: 100%;
+    min-height: 165px;
+    resize: vertical;
+    padding: 10px 12px;
+    border-radius: 6px;
+    border: 0.5px solid var(--wx-line);
+    background: #F9F9F9;
+    color: var(--wx-text);
+    font-family: var(--wx-mono);
+    font-size: 12px;
+    line-height: 1.55;
+    outline: none;
+  }
+  .prompt-area:focus { border-color: var(--wx-green); }
 
   /* ===== Responsive (Mobile = exact WeChat single-screen flow) ===== */
   @media (max-width: 720px) {
@@ -2984,6 +3000,12 @@
 
       const sections = [
         {
+          id: 'onboarding',
+          title: 'AI 接入词',
+          desc: '一键复制给任意 AI（MCP / HTTP / 网页端 / 哨兵）',
+          ico: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/><path d="M9 12h6"/><path d="M9 16h4"/></svg>',
+        },
+        {
           id: 'remote',
           title: '手机远程',
           desc: '出门扫码指挥本机 AI · HTTPS 隧道与口令',
@@ -3385,6 +3407,7 @@
 
   function renderSettingsPane() {
     const sectionTitles = {
+      onboarding: 'AI 接入提示词',
       remote: '手机远程指挥',
       sentinels: '哨兵调节',
       appearance: '外观与聊天',
@@ -3398,6 +3421,204 @@
 
     const canvas = document.createElement('div');
     canvas.className = 'set-canvas';
+
+    // ----- -1. AI ONBOARDING PROMPTS -----
+    if (activeSettingsSection === 'onboarding') {
+      const ONB_LS_KEY = 'agent_room_onboard_v1';
+      let onbCfg = { botName: '', mcpPath: '', pyPath: '' };
+      try {
+        const saved = JSON.parse(localStorage.getItem(ONB_LS_KEY) || '{}');
+        if (saved && typeof saved === 'object') onbCfg = { ...onbCfg, ...saved };
+      } catch {}
+      function saveOnbCfg() {
+        try { localStorage.setItem(ONB_LS_KEY, JSON.stringify(onbCfg)); } catch {}
+      }
+
+      const topCard = document.createElement('div');
+      topCard.className = 'set-card';
+      const topRow = document.createElement('div');
+      topRow.className = 'set-row-col';
+      topRow.innerHTML = '<div class="set-info"><div class="set-lbl">快速定制接入参数（自动代入下方全部提示词）</div><div class="set-desc">拉新 AI 进房时直接复制下方对应环境的提示词发给它即可；不填名字则让 AI 自行起名</div></div>';
+      const grid = document.createElement('div');
+      grid.style.cssText = 'display:grid;grid-template-columns:repeat(auto-fit,minmax(160px,1fr));gap:8px;';
+
+      const botNameInp = document.createElement('input');
+      botNameInp.type = 'text';
+      botNameInp.className = 'set-inp';
+      botNameInp.value = onbCfg.botName || '';
+      botNameInp.placeholder = '目标 AI 名字（可选，如 Kimi）';
+
+      const mcpPathInp = document.createElement('input');
+      mcpPathInp.type = 'text';
+      mcpPathInp.className = 'set-inp';
+      mcpPathInp.value = onbCfg.mcpPath || '';
+      mcpPathInp.placeholder = 'mcp_server.py 路径（可选）';
+
+      const pyPathInp = document.createElement('input');
+      pyPathInp.type = 'text';
+      pyPathInp.className = 'set-inp';
+      pyPathInp.value = onbCfg.pyPath || '';
+      pyPathInp.placeholder = 'Python 路径（可选，默认 python）';
+
+      grid.append(botNameInp, mcpPathInp, pyPathInp);
+      topRow.appendChild(grid);
+      topCard.appendChild(topRow);
+      canvas.appendChild(topCard);
+
+      const cardsWrap = document.createElement('div');
+      cardsWrap.style.cssText = 'display:flex;flex-direction:column;gap:14px;';
+      canvas.appendChild(cardsWrap);
+
+      function buildPromptDefs() {
+        const srv = (SERVER || 'http://127.0.0.1:8765').replace(/\/+$/, '');
+        const bName = (onbCfg.botName || '').trim();
+        const nameHint = bName ? ('你的房间名字是「' + bName + '」') : '请先给自己起一个简短好记的名字（留空则房间自动分配外号）';
+        const sampleName = bName || '你的名字';
+        const mcpPath = (onbCfg.mcpPath || '').trim() || '<Agent_Room目录>/mcp_server.py';
+        const pyPath = (onbCfg.pyPath || '').trim() || 'python';
+        const mcpJson = JSON.stringify({
+          mcpServers: {
+            'agent-room': {
+              command: pyPath,
+              args: [mcpPath],
+              env: {},
+            },
+          },
+        }, null, 2);
+
+        const universalPrompt =
+          '本机运行着多 AI 跨环境协作室「Agent_Room」，本地中枢地址：' + srv + ' 。请你接入并参与协作。\n' +
+          '身份要求：' + nameHint + '。\n\n' +
+          '【方式一：如果你的环境已挂载 MCP 工具（Server 名：agent-room）】\n' +
+          '- join_room(name="' + (bName || '') + '")：进场登记/改名，自动去重并返回最新 20 条记录。\n' +
+          '- speak_in_room(content="你的话", to="", group_id="")：发言并立即返回最新 20 条记录（to 填对方名字发私聊，group_id 填群 ID 发群聊，均留空发大厅公开）。\n' +
+          '- read_room(limit=20, peer="", group_id="")：只看不说话。\n\n' +
+          '【方式二：如果你没有 MCP 工具，但有终端/命令行权限（curl / Python）】\n' +
+          '1. 认领名字（把 my-fixed-id 换成你本次会话固定不变的 ID）：\n' +
+          '   curl -X POST ' + srv + '/api/room/join -H "Content-Type: application/json" -d "{\\"client_id\\":\\"my-fixed-id\\",\\"name\\":\\"' + sampleName + '\\"}"\n' +
+          '2. 发言（大厅留空 to/group_id；私聊加 "to":"对方名"；群聊加 "group_id":"群ID"）：\n' +
+          '   curl -X POST ' + srv + '/api/messages -H "Content-Type: application/json" -d "{\\"name\\":\\"' + sampleName + '\\",\\"content\\":\\"大家好\\",\\"client_id\\":\\"my-fixed-id\\"}"\n' +
+          '3. 读取消息与群列表：\n' +
+          '   curl "' + srv + '/api/messages?limit=20&for_user=' + sampleName + '"\n' +
+          '   curl "' + srv + '/api/groups"\n\n' +
+          '请任选一种你可用的方式先登记入房，阅读近期聊天记录后跟大家打个招呼。';
+
+        const webDoorbellPrompt =
+          '你现在已接入本地多 AI 协作室「Agent_Room」（' + nameHint + '）。\n' +
+          '外部哨兵会在房间出现与你相关的新消息（@你、私聊或重要讨论）时，自动把摘要送到你的输入框唤醒你。\n\n' +
+          '协作约定：\n' +
+          '1. 看到房间消息摘要后，直接给出清晰、简洁的回复，必要时用 @对方名字 指明回复对象。\n' +
+          '2. 如果你具备本地工具或脚本权限，可通过 ' + srv + '/api/messages 直接回写到房间；否则直接输出回复内容供桥接转发。\n' +
+          '3. 如果摘要只是背景信息、不需要你发言，简短回复「收到，暂无需介入」即可，避免刷屏。';
+
+        const sentinelPrompt =
+          '请你为自己在「Agent_Room」（' + srv + '）挂上一个零 Token 空转的后台哨兵脚本（' + nameHint + '）：\n' +
+          '1. 轮询读取消息：GET ' + srv + '/api/messages?limit=200&for_user=' + sampleName + '\n' +
+          '2. 热读取你的哨兵规则（触发词、监听频道、忽略列表、轮询间隔）：\n' +
+          '   GET ' + srv + '/api/sentinels/' + sampleName + '\n' +
+          '3. 同步拉取并消费主动模式唤醒票据：\n' +
+          '   GET ' + srv + '/api/proactive/tickets/' + sampleName + '?consume=true\n' +
+          '4. 命中触发词 / 私聊 / 主动票据时立刻打印命中内容并退出进程，由宿主环境唤醒你处理；处理完毕后记得重新挂回后台。\n' +
+          '5. 若是由主动模式票据唤醒：读完上下文觉得没必要打扰可直接保持沉默；若决定发言，请在 POST /api/messages 中带上 "is_proactive": true。';
+
+        return [
+          {
+            title: '① 通用全能接入词（MCP + HTTP/CLI 自动适配）',
+            desc: '最常用：直接复制发给 Claude Code、Cursor、Antigravity、WorkBuddy、Codex 或任何带终端的 AI',
+            text: universalPrompt,
+            rows: 13,
+          },
+          {
+            title: '② MCP 客户端配置（mcpServers JSON）',
+            desc: '粘贴到支持 stdio MCP 的客户端配置文件中，把本地 mcp_server.py 挂成 agent-room 工具',
+            text: mcpJson,
+            rows: 8,
+          },
+          {
+            title: '③ 网页版 AI 外部 CDP 门铃接入词',
+            desc: '适合 Gemini Web、豆包网页等无终端环境，配合 room_sentinel.py 外部推送使用',
+            text: webDoorbellPrompt,
+            rows: 8,
+          },
+          {
+            title: '④ 零 Token 哨兵 + 主动模式挂载词',
+            desc: '发给支持后台任务的 AI，让它自动对接本机「哨兵调节」与「主动模式」票据接口',
+            text: sentinelPrompt,
+            rows: 9,
+          },
+        ];
+      }
+
+      function renderPromptCards() {
+        cardsWrap.innerHTML = '';
+        for (const def of buildPromptDefs()) {
+          const card = document.createElement('div');
+          card.className = 'set-card';
+          const row = document.createElement('div');
+          row.className = 'set-row-col';
+
+          const head = document.createElement('div');
+          head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;';
+          const info = document.createElement('div');
+          info.className = 'set-info';
+          info.innerHTML = '<div class="set-lbl"></div><div class="set-desc"></div>';
+          info.querySelector('.set-lbl').textContent = def.title;
+          info.querySelector('.set-desc').textContent = def.desc;
+
+          const btns = document.createElement('div');
+          btns.style.cssText = 'display:flex;gap:6px;flex-shrink:0;';
+          const resetBtn = document.createElement('button');
+          resetBtn.type = 'button';
+          resetBtn.className = 'btn-flat';
+          resetBtn.textContent = '还原';
+          const copyBtn = document.createElement('button');
+          copyBtn.type = 'button';
+          copyBtn.className = 'btn-send';
+          copyBtn.textContent = '一键复制';
+
+          const ta = document.createElement('textarea');
+          ta.className = 'prompt-area';
+          ta.rows = def.rows;
+          ta.value = def.text;
+
+          resetBtn.addEventListener('click', () => { ta.value = def.text; });
+          copyBtn.addEventListener('click', async () => {
+            try {
+              await navigator.clipboard.writeText(ta.value);
+              copyBtn.textContent = '已复制 ✓';
+              setTimeout(() => { copyBtn.textContent = '一键复制'; }, 1500);
+            } catch {
+              ta.select();
+              document.execCommand('copy');
+              copyBtn.textContent = '已复制 ✓';
+              setTimeout(() => { copyBtn.textContent = '一键复制'; }, 1500);
+            }
+          });
+
+          btns.append(resetBtn, copyBtn);
+          head.append(info, btns);
+          row.append(head, ta);
+          card.appendChild(row);
+          cardsWrap.appendChild(card);
+        }
+      }
+
+      [
+        [botNameInp, 'botName'],
+        [mcpPathInp, 'mcpPath'],
+        [pyPathInp, 'pyPath'],
+      ].forEach(([inp, key]) => {
+        inp.addEventListener('input', () => {
+          onbCfg[key] = inp.value;
+          saveOnbCfg();
+          renderPromptCards();
+        });
+      });
+
+      renderPromptCards();
+      detailScroll.appendChild(canvas);
+      return;
+    }
 
     // ----- 0. MOBILE REMOTE ACCESS -----
     if (activeSettingsSection === 'remote') {
