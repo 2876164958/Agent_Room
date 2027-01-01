@@ -4048,6 +4048,16 @@
           wbToastTimer = setTimeout(() => { fl.style.opacity = '0.55'; }, 3500);
         }
 
+        // 0. Prominent Anti-Bot / Account Suspension Risk Warning Banner
+        const riskCard = document.createElement('div');
+        riskCard.style.cssText = 'padding:12px 14px;border-radius:10px;background:#FFF2F0;border:1px solid #FFCCC7;color:#820014;font-size:12.5px;line-height:1.6;';
+        riskCard.innerHTML =
+          '<div style="font-weight:700;font-size:13.5px;color:#CF1322;margin-bottom:4px;">⚠️ 账号风控与封号风险提示（使用前必读）</div>' +
+          '<div>本功能为实验性浏览器扩展桥接。虽然<b>不反代官方接口、不读取 Cookie</b>，但扩展通过自动填充输入框、自动点击发送与多轮循环回传结果，仍极易触发网页 AI 平台的前端反自动化风控，<b>可能导致账号被限流或封禁（已有 DeepSeek 网页版实测封号案例）</b>。</div>' +
+          '<div style="margin-top:4px;">• <b>切勿在主力号 / 付费号上</b>长时间开启「自动监听」「无审批模式」或「双向群聊挂机」；风险由使用者自行承担。</div>' +
+          '<div>• 若需长期稳定的多 Agent 自动协作，建议改用各平台<b>官方 API</b> 或官方 CLI / MCP 客户端接入 Agent_Room。</div>';
+        wrap.appendChild(riskCard);
+
         // 1. Bridge Status & One-Click Launch Card
         const stCard = document.createElement('div');
         stCard.className = 'set-card';
