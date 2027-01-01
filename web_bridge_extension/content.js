@@ -1064,6 +1064,7 @@
     .id-inp:focus { border-color:#07C160; }
     .dirs { border-top:1px solid #F0F0F0; padding-top:7px; font-size:11.5px; color:#666; line-height:1.45; word-break:break-all; }
     .dirs-tip { font-size:11px; color:#999; margin-top:2px; }
+    .risk-warn { font-size:11px; line-height:1.45; color:#A8071A; background:#FFF2F0; border:1px solid #FFCCC7; border-radius:6px; padding:6px 8px; }
     .logs { border-top:1px solid #F0F0F0; padding-top:6px; max-height:86px; overflow-y:auto; font-size:11px; line-height:1.45; color:#777; }
     .warn { font-size:11.5px; color:#FA5151; background:#FFF5F5; padding:7px 9px; border-radius:6px; line-height:1.45; }
     .approval { background:#FFFBE6; border:1px solid #FFE58F; border-radius:8px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
@@ -1114,6 +1115,11 @@
       '<span>桥:8766 <b style="color:' + (state.bridgeOnline ? '#07C160' : '#FA5151') + ';">' + (state.bridgeOnline ? '在线' : '离线') + '</b> · ' + state.watchStatus + '</span>' +
       '<span>房:8765 <b style="color:' + (state.roomOnline ? '#07C160' : '#999') + ';">' + (state.roomOnline ? '在线' : '未连') + '</b></span>';
     body.appendChild(stLine);
+
+    const riskEl = document.createElement('div');
+    riskEl.className = 'risk-warn';
+    riskEl.textContent = '⚠️ 风险提示：网页自动填框/连发可能触发平台反自动化风控甚至封号（DeepSeek 已有实测案例），请勿在主力/付费号开启全自动循环。';
+    body.appendChild(riskEl);
 
     if (!state.bridgeOnline) {
       const tip = document.createElement('div');
