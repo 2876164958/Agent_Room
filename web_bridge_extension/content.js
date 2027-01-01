@@ -152,9 +152,17 @@
     try { return (localStorage.getItem('ar_web_bridge_botname_' + SITE.id) || '').trim(); } catch { return ''; }
   })();
 
+  const savedManualPaste = (() => {
+    try {
+      const v = localStorage.getItem('ar_web_bridge_manual_paste_' + SITE.id);
+      return v === null ? true : v === '1';
+    } catch { return true; }
+  })();
+
   const state = {
     collapsed: false,
     autoWatch: true,
+    manualPaste: savedManualPaste, // true = copy tool result to clipboard only (no DOM fill / no auto-send)
     safeMode: true,          // synced with bridge policy autoApprove (safeMode = !autoApprove)
     roomSync: false,         // true = poll Agent_Room for @<botName> / proactive tickets
     botName: savedBotName || SITE.defaultBotName,
@@ -172,6 +180,7 @@
     busy: false,
     watchStatus: '监听中',
     pendingApproval: null,   // { tool, args, key }
+    lastManualResult: null,  // { tool, text, ok, copied, t }
     lastCandidateKey: '',
     lastCandidateText: '',
     lastCandidateChangeTs: 0,
@@ -764,6 +773,28 @@
     ].filter(Boolean).join('\n');
   }
 
+  async function copyToClipboard(text) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        return true;
+      }
+    } catch {}
+    try {
+      const ta = document.createElement('textarea');
+      ta.value = text;
+      ta.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;';
+      document.body.appendChild(ta);
+      ta.focus();
+      ta.select();
+      const ok = document.execCommand('copy');
+      ta.remove();
+      return Boolean(ok);
+    } catch {
+      return false;
+    }
+  }
+
   async function runToolAndReply(call) {
     state.busy = true;
     state.watchStatus = '执行中：' + call.tool;
@@ -779,13 +810,31 @@
     });
 
     let resultText;
+    let isOk = false;
     if (resp.ok && resp.data) {
-      resultText = '[工具执行结果] tool=' + call.tool + ' ok=' + Boolean(resp.data.ok) + '\n' + (resp.data.output || '') + '\n[工具结果结束]';
+      isOk = Boolean(resp.data.ok);
+      resultText = '[工具执行结果] tool=' + call.tool + ' ok=' + isOk + '\n' + (resp.data.output || '') + '\n[工具结果结束]';
       addLog('工具完成：' + call.tool);
     } else {
       const errDetail = (resp.data && resp.data.detail) || resp.error || ('HTTP ' + resp.status);
       resultText = '[工具执行结果] tool=' + call.tool + ' ok=false\n错误：' + errDetail + '\n[工具结果结束]';
       addLog('工具失败：' + errDetail, true);
+    }
+
+    if (state.manualPaste) {
+      const copied = await copyToClipboard(resultText);
+      state.lastManualResult = {
+        tool: call.tool,
+        text: resultText,
+        ok: isOk,
+        copied,
+        t: new Date().toTimeString().slice(0, 8),
+      };
+      addLog(copied ? '已复制结果，请手动 Ctrl+V 粘贴回车发送' : '结果已就绪，请点「复制结果」后手动粘贴');
+      state.busy = false;
+      state.watchStatus = '待手动粘贴';
+      renderPanel();
+      return;
     }
 
     await new Promise((r) => setTimeout(r, SEND_DELAY_MS));
@@ -875,7 +924,15 @@
     if (hits.length) {
       const last = hits[hits.length - 1];
       const summary = hits.map((m) => `[${m.name}]: ${m.content}`).join('\n');
+      const incoming = '[Agent_Room 来信]\n' + summary + '\n请直接回复（如需查本地文件可用 local-tool）。';
       state.stepCount = 0;
+      if (state.manualPaste) {
+        const copied = await copyToClipboard(incoming);
+        state.lastManualResult = { tool: 'Agent_Room来信', text: incoming, ok: true, copied, t: new Date().toTimeString().slice(0, 8) };
+        addLog('收到 Agent_Room 新消息（手动模式未自动注入，请粘贴发送）');
+        renderPanel();
+        return;
+      }
       state.pendingBaselineText = extractLatestAssistantPlainText();
       state.pendingSentAt = Date.now();
       state.lastCandidateText = '';
@@ -889,7 +946,15 @@
       await fillAndSend('[Agent_Room 来信]\n' + summary + '\n请直接回复（如需查本地文件可用 local-tool，最终回复会自动发回 Agent_Room）。');
     } else if (tickets.length) {
       const tk = tickets[0];
+      const tkText = tk.prompt || '[主动模式唤醒] 请简短打个招呼或汇报近况。';
       state.stepCount = 0;
+      if (state.manualPaste) {
+        const copied = await copyToClipboard(tkText);
+        state.lastManualResult = { tool: '主动票据', text: tkText, ok: true, copied, t: new Date().toTimeString().slice(0, 8) };
+        addLog('收到主动模式票据（手动模式已转存剪贴板）');
+        renderPanel();
+        return;
+      }
       state.pendingBaselineText = extractLatestAssistantPlainText();
       state.pendingSentAt = Date.now();
       state.lastCandidateText = '';
@@ -900,7 +965,7 @@
         is_proactive: true,
       };
       addLog('收到主动模式票据：' + tk.reason);
-      await fillAndSend(tk.prompt || '[主动模式唤醒] 请简短打个招呼或汇报近况。');
+      await fillAndSend(tkText);
     }
   }
 
@@ -1065,6 +1130,8 @@
     .dirs { border-top:1px solid #F0F0F0; padding-top:7px; font-size:11.5px; color:#666; line-height:1.45; word-break:break-all; }
     .dirs-tip { font-size:11px; color:#999; margin-top:2px; }
     .risk-warn { font-size:11px; line-height:1.45; color:#A8071A; background:#FFF2F0; border:1px solid #FFCCC7; border-radius:6px; padding:6px 8px; }
+    .manual-box { background:#F6FFED; border:1px solid #B7EB8F; border-radius:8px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
+    .manual-box pre { margin:0; font-size:11px; white-space:pre-wrap; word-break:break-all; max-height:92px; overflow:auto; background:#fff; padding:5px; border-radius:4px; border:1px solid #D9F7BE; color:#333; }
     .logs { border-top:1px solid #F0F0F0; padding-top:6px; max-height:86px; overflow-y:auto; font-size:11px; line-height:1.45; color:#777; }
     .warn { font-size:11.5px; color:#FA5151; background:#FFF5F5; padding:7px 9px; border-radius:6px; line-height:1.45; }
     .approval { background:#FFFBE6; border:1px solid #FFE58F; border-radius:8px; padding:9px 10px; display:flex; flex-direction:column; gap:6px; }
@@ -1118,8 +1185,53 @@
 
     const riskEl = document.createElement('div');
     riskEl.className = 'risk-warn';
-    riskEl.textContent = '⚠️ 风险提示：网页自动填框/连发可能触发平台反自动化风控甚至封号（DeepSeek 已有实测案例），请勿在主力/付费号开启全自动循环。';
+    riskEl.textContent = state.manualPaste
+      ? '🛡️ 当前为「手动粘贴模式」：不自动填框/不自动发送，可大幅降低风控概率。'
+      : '⚠️ 自动回填模式风险提示：脚本自动填框/连发可能触发平台风控甚至封号（DeepSeek 已有实测案例），请勿用于主力/付费号。';
+    if (state.manualPaste) {
+      riskEl.style.background = '#F6FFED';
+      riskEl.style.borderColor = '#B7EB8F';
+      riskEl.style.color = '#237804';
+    }
     body.appendChild(riskEl);
+
+    if (state.lastManualResult) {
+      const mr = state.lastManualResult;
+      const mbox = document.createElement('div');
+      mbox.className = 'manual-box';
+      const mt = document.createElement('div');
+      mt.style.cssText = 'font-weight:600;color:#237804;font-size:12px;';
+      mt.textContent = (mr.copied ? '已复制到剪贴板：' : '结果已就绪：') + mr.tool + '（请 Ctrl+V 发送）';
+      const mpre = document.createElement('pre');
+      mpre.textContent = mr.text.slice(0, 600);
+      const mRow = document.createElement('div');
+      mRow.className = 'btn-row';
+      const cpBtn = document.createElement('button');
+      cpBtn.type = 'button';
+      cpBtn.className = 'btn-primary';
+      cpBtn.textContent = mr.copied ? '再次复制结果' : '复制结果';
+      cpBtn.addEventListener('click', async () => {
+        const ok = await copyToClipboard(mr.text);
+        cpBtn.textContent = ok ? '已复制 ✓' : '复制失败';
+        if (ok) {
+          state.lastManualResult.copied = true;
+          addLog('已复制 ' + mr.tool + ' 结果到剪贴板');
+        }
+        setTimeout(() => { cpBtn.textContent = '再次复制结果'; }, 1200);
+      });
+      const clrBtn = document.createElement('button');
+      clrBtn.type = 'button';
+      clrBtn.className = 'btn-flat';
+      clrBtn.textContent = '清空';
+      clrBtn.addEventListener('click', () => {
+        state.lastManualResult = null;
+        state.watchStatus = '监听中';
+        renderPanel();
+      });
+      mRow.append(cpBtn, clrBtn);
+      mbox.append(mt, mpre, mRow);
+      body.appendChild(mbox);
+    }
 
     if (!state.bridgeOnline) {
       const tip = document.createElement('div');
@@ -1170,7 +1282,14 @@
         state.pendingApproval = null;
         state.executedKeys.add(c.key);
         addLog('已拒绝：' + c.tool, true);
-        await fillAndSend('[工具执行结果] tool=' + c.tool + ' ok=false\n用户拒绝了本次写入/执行请求。');
+        const rejText = '[工具执行结果] tool=' + c.tool + ' ok=false\n用户拒绝了本次写入/执行请求。';
+        if (state.manualPaste) {
+          const copied = await copyToClipboard(rejText);
+          state.lastManualResult = { tool: c.tool, text: rejText, ok: false, copied, t: new Date().toTimeString().slice(0, 8) };
+          renderPanel();
+          return;
+        }
+        await fillAndSend(rejText);
       });
       bRow.append(okBtn, noBtn);
       box.append(t, pre, bRow);
@@ -1183,11 +1302,19 @@
     const injBtn = document.createElement('button');
     injBtn.type = 'button';
     injBtn.className = 'btn-primary';
-    injBtn.textContent = '一键注入本地工具能力';
+    injBtn.textContent = state.manualPaste ? '复制工具协议提示词' : '一键注入本地工具能力';
     injBtn.addEventListener('click', async () => {
       await refreshStatus();
       state.stepCount = 0;
-      const ok = await fillAndSend(buildProtocolPrompt());
+      const prompt = buildProtocolPrompt();
+      if (state.manualPaste) {
+        const copied = await copyToClipboard(prompt);
+        state.lastManualResult = { tool: '工具协议提示词', text: prompt, ok: true, copied, t: new Date().toTimeString().slice(0, 8) };
+        addLog(copied ? '已复制协议提示词，请手动 Ctrl+V 粘贴发送' : '协议已生成，请点「复制结果」后手动粘贴');
+        renderPanel();
+        return;
+      }
+      const ok = await fillAndSend(prompt);
       if (ok) addLog('已向 ' + SITE.label + ' 注入本地工具协议');
     });
     const scanBtn = document.createElement('button');
@@ -1216,6 +1343,12 @@
       return r;
     }
 
+    body.appendChild(makeToggleRow('手动粘贴模式（仅复制结果 · 推荐）', state.manualPaste, (v) => {
+      state.manualPaste = v;
+      try { localStorage.setItem('ar_web_bridge_manual_paste_' + SITE.id, v ? '1' : '0'); } catch {}
+      addLog(v ? '已切换为手动粘贴模式（不自动填框/发送）' : '已切换为自动回填模式（注意平台风控风险！）', !v);
+      renderPanel();
+    }));
     body.appendChild(makeToggleRow('自动监听并执行 local-tool', state.autoWatch, (v) => { state.autoWatch = v; renderPanel(); }));
     body.appendChild(makeToggleRow('无审批模式（写文件/命令免弹窗）', !state.safeMode, async (v) => {
       state.safeMode = !v;
