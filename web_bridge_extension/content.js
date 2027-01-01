@@ -176,6 +176,8 @@
     seenRoomIds: new Set(),
     roomInitDone: false,
     pendingRoomReplyTarget: null,
+    pendingBaselineText: '',
+    pendingSentAt: 0,
     logs: [],
   };
 
@@ -366,6 +368,9 @@
   }
 
   function isGenerating() {
+    // Claude explicitly marks actively streaming responses with data-is-streaming="true"
+    if (document.querySelector('[data-is-streaming="true"]')) return true;
+
     const btns = document.querySelectorAll('button, [role="button"], [data-testid*="stop"]');
     for (const b of btns) {
       if (!isVisibleEl(b)) continue;
@@ -685,6 +690,9 @@
   function extractLatestAssistantPlainText() {
     const selectors = [
       '.ds-markdown',
+      '.font-claude-response',
+      '.standard-markdown',
+      '.progressive-markdown',
       '[data-message-author-role="assistant"] .markdown',
       '[data-testid*="assistant"] [class*="markdown"]',
       '[class*="markdown-body"]',
@@ -848,6 +856,10 @@
       const last = hits[hits.length - 1];
       const summary = hits.map((m) => `[${m.name}]: ${m.content}`).join('\n');
       state.stepCount = 0;
+      state.pendingBaselineText = extractLatestAssistantPlainText();
+      state.pendingSentAt = Date.now();
+      state.lastCandidateText = '';
+      state.lastCandidateChangeTs = Date.now();
       state.pendingRoomReplyTarget = {
         to: last.to ? last.name : '',
         group_id: last.group_id || '',
@@ -858,6 +870,10 @@
     } else if (tickets.length) {
       const tk = tickets[0];
       state.stepCount = 0;
+      state.pendingBaselineText = extractLatestAssistantPlainText();
+      state.pendingSentAt = Date.now();
+      state.lastCandidateText = '';
+      state.lastCandidateChangeTs = Date.now();
       state.pendingRoomReplyTarget = {
         to: tk.target === 'dm_owner' ? '坠雨' : '',
         group_id: '',
@@ -929,8 +945,11 @@
     }
 
     if (state.pendingRoomReplyTarget && state.roomSync) {
+      // Wait at least 2.5s after sending the prompt, and NEVER echo back the previous reply
+      if (Date.now() - state.pendingSentAt < 2500) return;
       const plain = extractLatestAssistantPlainText();
-      if (plain && !plain.includes('"tool"') && !plain.includes('本地工具桥已就绪')) {
+      if (!plain || plain === state.pendingBaselineText) return;
+      if (!plain.includes('"tool"') && !plain.includes('本地工具桥已就绪')) {
         if (plain !== state.lastCandidateText) {
           state.lastCandidateText = plain;
           state.lastCandidateChangeTs = Date.now();
@@ -939,6 +958,7 @@
         if (Date.now() - state.lastCandidateChangeTs >= STABLE_MS) {
           const tgt = state.pendingRoomReplyTarget;
           state.pendingRoomReplyTarget = null;
+          state.pendingBaselineText = plain;
           const r = await bgFetch(ROOM_BASE + '/api/messages', 'POST', {
             name: state.botName,
             content: plain.slice(0, 6000),
