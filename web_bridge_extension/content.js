@@ -813,11 +813,11 @@
     let isOk = false;
     if (resp.ok && resp.data) {
       isOk = Boolean(resp.data.ok);
-      resultText = '[工具执行结果] tool=' + call.tool + ' ok=' + isOk + '\n' + (resp.data.output || '') + '\n[工具结果结束]';
+      resultText = (isOk ? '我这边刚执行完了（' : '我这边刚跑了一下但出错了（') + call.tool + '）：\n\n' + (resp.data.output || '（无输出）');
       addLog('工具完成：' + call.tool);
     } else {
       const errDetail = (resp.data && resp.data.detail) || resp.error || ('HTTP ' + resp.status);
-      resultText = '[工具执行结果] tool=' + call.tool + ' ok=false\n错误：' + errDetail + '\n[工具结果结束]';
+      resultText = '刚才试了一下 ' + call.tool + '，没成功，报错是：\n' + errDetail;
       addLog('工具失败：' + errDetail, true);
     }
 
@@ -1282,7 +1282,7 @@
         state.pendingApproval = null;
         state.executedKeys.add(c.key);
         addLog('已拒绝：' + c.tool, true);
-        const rejText = '[工具执行结果] tool=' + c.tool + ' ok=false\n用户拒绝了本次写入/执行请求。';
+        const rejText = '这次的 ' + c.tool + ' 我没执行，换个方式或者先告诉我为什么需要这一步吧。';
         if (state.manualPaste) {
           const copied = await copyToClipboard(rejText);
           state.lastManualResult = { tool: c.tool, text: rejText, ok: false, copied, t: new Date().toTimeString().slice(0, 8) };
