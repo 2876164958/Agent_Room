@@ -166,6 +166,8 @@
     workspaceSource: 'global',
     readOnly: false,
     allowRunCommand: true,
+    fullDiskMode: false,
+    drives: [],
     stepCount: 0,
     busy: false,
     watchStatus: '监听中',
@@ -731,18 +733,21 @@
 
   function buildProtocolPrompt() {
     const dirs = state.allowedDirs.length ? state.allowedDirs.join(' , ') : '(请在 Agent_Room 设置 → 网页 AI 工作区确认授权目录)';
+    const scopeLine = state.fullDiskMode
+      ? ('你当前的 Agent 身份为「' + state.botName + '」（站点：' + SITE.label + '），已开启【全盘模式】：拥有与本机终端相同的完整当前用户读写与命令权限。相对路径默认基于工作区（' + dirs + '），也可直接使用任意盘绝对路径（如 C:\\...、D:\\...、E:\\...）' + (state.drives.length ? ('（当前盘符：' + state.drives.join(' ') + '）') : '') + '；list_dir 传 path="/" 可列出本机全部盘符。')
+      : ('你当前的 Agent 身份为「' + state.botName + '」（站点：' + SITE.label + '），可以通过本机安全工具桥访问我授权的本地工作区：' + dirs);
     const modeNote = state.readOnly
       ? '【权限】当前工作区为只读模式（仅允许 list_dir / read_file / search_files / room_read / room_speak）。'
       : (state.allowRunCommand ? '' : '【权限】当前工作区已禁用 run_command（允许文件读写与聊天室工具）。');
     return [
       '[Agent_Room 本地工具协议已开启]',
-      '你当前的 Agent 身份为「' + state.botName + '」（站点：' + SITE.label + '），可以通过本机安全工具桥访问我授权的本地工作区：' + dirs,
+      scopeLine,
       modeNote,
       '当你需要调用工具时，请**只在回答末尾输出一个 `local-tool` JSON 代码块**（每次一个，不要加 _example 字段），说完立即停止等待我回传结果，格式示例：',
       '```local-tool',
       '{"tool": "list_dir", "path": "", "_example": true}',
       '```',
-      '可用工具（只填所需字段，相对路径默认基于首个授权目录）：',
+      '可用工具（只填所需字段，相对路径默认基于首个授权目录' + (state.fullDiskMode ? '；全盘模式支持任意盘绝对路径，list_dir 的 path="/" 列出全部盘符' : '') + '）：',
       '- list_dir: {"tool":"list_dir", "path":"", "max_depth":2}',
       '- read_file: {"tool":"read_file", "path":"文件名", "start_line":1, "end_line":200}',
       '- search_files: {"tool":"search_files", "path":"", "query":"关键词或文件名通配符", "glob":"*"}（同时搜文件名和内容）',
@@ -802,6 +807,8 @@
       state.readOnly = Boolean(resp.data.readOnly);
       state.allowRunCommand = resp.data.allowRunCommand !== false;
       state.safeMode = !Boolean(resp.data.autoApprove);
+      state.fullDiskMode = Boolean(resp.data.fullDiskMode);
+      state.drives = Array.isArray(resp.data.drives) ? resp.data.drives : [];
       if (!state.safeMode && state.pendingApproval && !state.busy) {
         const autoCall = state.pendingApproval;
         state.pendingApproval = null;
@@ -1206,7 +1213,7 @@
     body.appendChild(makeToggleRow('自动监听并执行 local-tool', state.autoWatch, (v) => { state.autoWatch = v; renderPanel(); }));
     body.appendChild(makeToggleRow('无审批模式（写文件/命令免弹窗）', !state.safeMode, async (v) => {
       state.safeMode = !v;
-      addLog(v ? '已切换为无审批模式（仍在工作区白名单内）' : '已切换为安全审批模式');
+      addLog(v ? '已切换为无审批模式' : '已切换为安全审批模式');
       const stResp = await bgFetch(BRIDGE_BASE + '/api/bridge/status?agent=' + encodeURIComponent(state.botName), 'GET');
       if (stResp.ok && stResp.data) {
         const agents = stResp.data.agentWorkspaces || {};
@@ -1223,6 +1230,21 @@
         runToolAndReply(c);
       }
       renderPanel();
+    }));
+    body.appendChild(makeToggleRow('全盘模式（完整本机权限）', state.fullDiskMode, async (v) => {
+      state.fullDiskMode = v;
+      addLog(v ? '已开启全盘模式（完整本机权限）' : '已关闭全盘模式，恢复白名单隔离');
+      const stResp = await bgFetch(BRIDGE_BASE + '/api/bridge/status?agent=' + encodeURIComponent(state.botName), 'GET');
+      if (stResp.ok && stResp.data) {
+        const agents = stResp.data.agentWorkspaces || {};
+        if (agents[state.botName]) {
+          agents[state.botName] = { ...agents[state.botName], fullDiskMode: v };
+          await bgFetch(BRIDGE_BASE + '/api/bridge/config', 'POST', { agentWorkspaces: agents });
+        } else {
+          await bgFetch(BRIDGE_BASE + '/api/bridge/config', 'POST', { fullDiskMode: v });
+        }
+      }
+      refreshStatus();
     }));
     body.appendChild(makeToggleRow('双向接入 Agent_Room 群聊', state.roomSync, (v) => {
       state.roomSync = v;
@@ -1255,9 +1277,10 @@
     const srcTag = state.workspaceSource && state.workspaceSource.startsWith('agent:')
       ? '专属工作区'
       : '全局默认';
+    const fdTag = state.fullDiskMode ? ' · 全盘模式' : '';
     const roTag = state.readOnly ? ' · 只读' : (!state.safeMode ? ' · 无审批' : ' · 需审批');
     dirWrap.innerHTML = '<div></div><div class="dirs-tip">可在 Agent_Room 设置 → 网页 AI 工作区 随时指定/切换</div>';
-    dirWrap.firstChild.textContent = '工作区（' + srcTag + roTag + '）：' + (state.allowedDirs.join(' | ') || '未连接');
+    dirWrap.firstChild.textContent = '工作区（' + srcTag + fdTag + roTag + '）：' + (state.fullDiskMode && state.drives.length ? ('全盘 ' + state.drives.join(' ') + ' ｜ 默认：' + (state.allowedDirs[0] || '')) : (state.allowedDirs.join(' | ') || '未连接'));
     body.appendChild(dirWrap);
 
     if (state.logs.length) {
