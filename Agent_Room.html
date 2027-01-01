@@ -3006,6 +3006,12 @@
           ico: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M16 4h2a2 2 0 0 1 2 2v14a2 2 0 0 1-2 2H6a2 2 0 0 1-2-2V6a2 2 0 0 1 2-2h2"/><rect x="8" y="2" width="8" height="4" rx="1" ry="1"/><path d="M9 12h6"/><path d="M9 16h4"/></svg>',
         },
         {
+          id: 'web_bridge',
+          title: '网页 AI 工作区',
+          desc: '给 DeepSeek 等网页 Agent 指定目录与无审批模式',
+          ico: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>',
+        },
+        {
           id: 'remote',
           title: '手机远程',
           desc: '出门扫码指挥本机 AI · HTTPS 隧道与口令',
@@ -3408,6 +3414,7 @@
   function renderSettingsPane() {
     const sectionTitles = {
       onboarding: 'AI 接入提示词',
+      web_bridge: '网页 AI 工作区',
       remote: '手机远程指挥',
       sentinels: '哨兵调节',
       appearance: '外观与聊天',
@@ -3617,6 +3624,764 @@
 
       renderPromptCards();
       detailScroll.appendChild(canvas);
+      return;
+    }
+
+    // ----- -0.5. WEB AI AGENT WORKSPACES & AUTO-APPROVE -----
+    if (activeSettingsSection === 'web_bridge') {
+      const wrap = document.createElement('div');
+      wrap.className = 'set-canvas';
+      wrap.style.margin = '0';
+      wrap.innerHTML = '<div class="set-card"><div class="set-row"><div class="set-info"><div class="set-lbl">正在读取网页 AI 本地工具桥配置…</div></div></div></div>';
+      canvas.appendChild(wrap);
+      detailScroll.appendChild(canvas);
+
+      function openFolderPicker(initialPath, onPick) {
+        const mask = document.createElement('div');
+        mask.style.cssText = 'position:fixed;inset:0;background:rgba(0,0,0,0.42);z-index:9999;display:flex;align-items:center;justify-content:center;padding:16px;';
+        const dlg = document.createElement('div');
+        dlg.style.cssText = 'width:min(540px,100%);max-height:80vh;background:var(--wx-card);color:var(--wx-text);border-radius:10px;border:1px solid var(--wx-border);box-shadow:0 16px 40px rgba(0,0,0,0.22);display:flex;flex-direction:column;overflow:hidden;';
+
+        const head = document.createElement('div');
+        head.style.cssText = 'display:flex;align-items:center;justify-content:space-between;padding:12px 16px;border-bottom:1px solid var(--wx-border);font-weight:600;font-size:14px;';
+        head.innerHTML = '<span>选择工作区文件夹</span>';
+        const xBtn = document.createElement('button');
+        xBtn.type = 'button';
+        xBtn.className = 'btn-flat';
+        xBtn.textContent = '关闭';
+        xBtn.addEventListener('click', () => mask.remove());
+        head.appendChild(xBtn);
+
+        const quickBar = document.createElement('div');
+        quickBar.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;padding:10px 16px 6px;border-bottom:1px solid var(--wx-border-light);';
+
+        const curBar = document.createElement('div');
+        curBar.style.cssText = 'display:flex;align-items:center;gap:8px;padding:8px 16px;background:var(--wx-bg);font-size:12px;color:var(--wx-muted);border-bottom:1px solid var(--wx-border-light);';
+        const upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'btn-flat';
+        upBtn.textContent = '↑ 上一级';
+        const curLbl = document.createElement('div');
+        curLbl.style.cssText = 'flex:1;min-width:0;word-break:break-all;color:var(--wx-text);font-family:monospace;';
+        curBar.append(upBtn, curLbl);
+
+        const listEl = document.createElement('div');
+        listEl.style.cssText = 'flex:1;overflow-y:auto;padding:8px 12px;display:flex;flex-direction:column;gap:4px;min-height:220px;';
+
+        const foot = document.createElement('div');
+        foot.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:10px;padding:10px 16px;border-top:1px solid var(--wx-border);';
+        const errHint = document.createElement('div');
+        errHint.style.cssText = 'font-size:12px;color:#FA5151;flex:1;';
+        const pickBtn = document.createElement('button');
+        pickBtn.type = 'button';
+        pickBtn.className = 'btn-send';
+        pickBtn.textContent = '选择当前文件夹';
+        foot.append(errHint, pickBtn);
+
+        dlg.append(head, quickBar, curBar, listEl, foot);
+        mask.appendChild(dlg);
+        mask.addEventListener('click', (e) => { if (e.target === mask) mask.remove(); });
+        document.body.appendChild(mask);
+
+        let curPath = '';
+        let parentPath = '';
+
+        async function loadDir(p) {
+          errHint.textContent = '';
+          listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--wx-muted);font-size:12.5px;">正在读取目录…</div>';
+          try {
+            const res = await apiFetch('/api/web-bridge/browse?path=' + encodeURIComponent(p || ''), { cache: 'no-store' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+            curPath = data.current || '';
+            parentPath = data.parent || '';
+            curLbl.textContent = curPath || '此电脑（选择磁盘）';
+            upBtn.disabled = !curPath;
+            pickBtn.disabled = !curPath;
+
+            quickBar.innerHTML = '';
+            for (const sc of (data.shortcuts || [])) {
+              const b = document.createElement('button');
+              b.type = 'button';
+              b.className = 'btn-flat';
+              b.style.fontSize = '12px';
+              b.textContent = sc.label;
+              b.addEventListener('click', () => loadDir(sc.path));
+              quickBar.appendChild(b);
+            }
+            const drivesBtn = document.createElement('button');
+            drivesBtn.type = 'button';
+            drivesBtn.className = 'btn-flat';
+            drivesBtn.style.fontSize = '12px';
+            drivesBtn.textContent = '此电脑';
+            drivesBtn.addEventListener('click', () => loadDir(''));
+            quickBar.appendChild(drivesBtn);
+
+            listEl.innerHTML = '';
+            if (!data.items || !data.items.length) {
+              listEl.innerHTML = '<div style="padding:18px;text-align:center;color:var(--wx-muted);font-size:12.5px;">（该目录下没有子文件夹，可直接点击右下角「选择当前文件夹」）</div>';
+            } else {
+              for (const it of data.items) {
+                const row = document.createElement('button');
+                row.type = 'button';
+                row.style.cssText = 'display:flex;align-items:center;gap:8px;width:100%;text-align:left;padding:8px 10px;border:none;border-radius:6px;background:transparent;color:var(--wx-text);cursor:pointer;font-size:13px;font-family:inherit;';
+                row.innerHTML = '<span style="opacity:.75;">📁</span><span style="flex:1;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;"></span>';
+                row.querySelector('span:last-child').textContent = it.name;
+                row.addEventListener('mouseenter', () => { row.style.background = 'var(--wx-hover)'; });
+                row.addEventListener('mouseleave', () => { row.style.background = 'transparent'; });
+                row.addEventListener('click', () => loadDir(it.path));
+                listEl.appendChild(row);
+              }
+            }
+          } catch (e) {
+            errHint.textContent = '读取失败：' + (e.message || e);
+            listEl.innerHTML = '';
+          }
+        }
+
+        upBtn.addEventListener('click', () => loadDir(parentPath));
+        pickBtn.addEventListener('click', () => {
+          if (!curPath) return;
+          mask.remove();
+          onPick(curPath);
+        });
+        loadDir(initialPath || '');
+      }
+
+      let wbToastTimer = null;
+      function renderWebBridgeUI(st, flashMsg, isErr) {
+        wrap.innerHTML = '';
+        const cfg = st.config || { allowedDirs: [], allowRunCommand: true, autoApprove: false, agentWorkspaces: {} };
+        const dirExists = st.dirExists || {};
+        const agents = cfg.agentWorkspaces || {};
+
+        async function commitWebBridge(patch, okText) {
+          try {
+            const res = await apiFetch('/api/web-bridge/config', {
+              method: 'PUT',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify(patch),
+            });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+            renderWebBridgeUI(data, okText || '已保存，网页端即时生效', false);
+          } catch (e) {
+            renderWebBridgeUI(st, '保存失败：' + (e.message || e), true);
+          }
+        }
+
+        // Flash status banner if any
+        if (flashMsg) {
+          const fl = document.createElement('div');
+          fl.style.cssText = 'padding:8px 12px;border-radius:8px;font-size:12.5px;margin-bottom:2px;' +
+            (isErr ? 'background:#FFF2F0;color:#CF1322;border:1px solid #FFCCC7;' : 'background:#F6FFED;color:#237804;border:1px solid #B7EB8F;');
+          fl.textContent = flashMsg;
+          wrap.appendChild(fl);
+          clearTimeout(wbToastTimer);
+          wbToastTimer = setTimeout(() => { fl.style.opacity = '0.55'; }, 3500);
+        }
+
+        // 1. Bridge Status & One-Click Launch Card
+        const stCard = document.createElement('div');
+        stCard.className = 'set-card';
+        const stRow = document.createElement('div');
+        stRow.className = 'set-row';
+        const pillHtml = st.bridgeOnline
+          ? '<span class="remote-pill live">● 本地工具桥运行中（127.0.0.1:' + (st.bridgePort || 8766) + '）</span>'
+          : '<span class="remote-pill">○ 本地工具桥未启动（:' + (st.bridgePort || 8766) + '）</span>';
+        stRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">网页 AI 本地工具桥（一键启动）</div>' +
+            '<div class="set-desc">供 DeepSeek 等网页端 AI 安全读写本机指定工作区（零反代、零碰 Cookie；改完下方配置无需重启即时生效）</div>' +
+            '<div style="margin-top:6px;">' + pillHtml + '</div>' +
+          '</div>';
+        const stBtns = document.createElement('div');
+        stBtns.style.cssText = 'display:flex;gap:6px;flex-shrink:0;flex-wrap:wrap;';
+
+        const launchComboBtn = document.createElement('button');
+        launchComboBtn.type = 'button';
+        launchComboBtn.className = 'btn-send';
+        launchComboBtn.textContent = st.bridgeOnline ? '打开 DeepSeek 网页版 ↗' : '一键启动并打开 DeepSeek ↗';
+        launchComboBtn.addEventListener('click', async () => {
+          if (!st.bridgeOnline && st.bridgeScriptExists) {
+            launchComboBtn.disabled = true;
+            launchComboBtn.textContent = '正在启动工具桥…';
+            try {
+              const res = await apiFetch('/api/web-bridge/start', { method: 'POST' });
+              const data = await res.json();
+              if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+              window.open('https://chat.deepseek.com', '_blank', 'noopener');
+              renderWebBridgeUI(data, data.bridgeOnline ? '本地工具桥已启动，并已为你打开 DeepSeek 网页版' : '已尝试启动工具桥，请稍后刷新查看状态', !data.bridgeOnline);
+              return;
+            } catch (e) {
+              renderWebBridgeUI(st, '启动失败：' + (e.message || e), true);
+              return;
+            }
+          }
+          window.open('https://chat.deepseek.com', '_blank', 'noopener');
+        });
+        stBtns.appendChild(launchComboBtn);
+
+        if (!st.bridgeOnline && st.bridgeScriptExists) {
+          const startBtn = document.createElement('button');
+          startBtn.type = 'button';
+          startBtn.className = 'btn-flat';
+          startBtn.textContent = '仅启动工具桥';
+          startBtn.addEventListener('click', async () => {
+            startBtn.disabled = true;
+            startBtn.textContent = '启动中…';
+            try {
+              const res = await apiFetch('/api/web-bridge/start', { method: 'POST' });
+              const data = await res.json();
+              if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+              renderWebBridgeUI(data, data.bridgeOnline ? '本地工具桥已启动' : '已尝试启动，请稍后刷新查看状态', !data.bridgeOnline);
+            } catch (e) {
+              renderWebBridgeUI(st, '启动失败：' + (e.message || e), true);
+            }
+          });
+          stBtns.appendChild(startBtn);
+        }
+        const refBtn = document.createElement('button');
+        refBtn.type = 'button';
+        refBtn.className = 'btn-flat';
+        refBtn.textContent = '刷新状态';
+        refBtn.addEventListener('click', () => loadWebBridgeStatus());
+        stBtns.appendChild(refBtn);
+        stRow.appendChild(stBtns);
+        // Quick-open multi-platform Web AI bar
+        const webSites = [
+          { name: 'DeepSeek', url: 'https://chat.deepseek.com', tag: '已验证' },
+          { name: '腾讯元宝', url: 'https://yuanbao.tencent.com', tag: '满血DS+混元' },
+          { name: 'Kimi', url: 'https://www.kimi.com', tag: '长上下文' },
+          { name: '通义千问', url: 'https://chat.qwen.ai', tag: '代码强' },
+          { name: '豆包', url: 'https://www.doubao.com', tag: '响应快' },
+          { name: '智谱清言', url: 'https://chatglm.cn', tag: 'GLM' },
+          { name: 'ChatGPT', url: 'https://chatgpt.com', tag: '海外' },
+          { name: 'Claude', url: 'https://claude.ai', tag: '海外' },
+          { name: 'Gemini', url: 'https://gemini.google.com', tag: '海外' },
+          { name: 'Grok', url: 'https://grok.com', tag: '海外' },
+        ];
+        const sitesRow = document.createElement('div');
+        sitesRow.className = 'set-row-col';
+        sitesRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">快捷打开支持的网页 AI（全平台通用扩展 v2.0）</div>' +
+            '<div class="set-desc">同一套扩展自动识别站点并匹配对应的独立工作区，点下方任意平台即可直接开测</div>' +
+          '</div>';
+        const sitesGrid = document.createElement('div');
+        sitesGrid.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;';
+        for (const ws of webSites) {
+          const sb = document.createElement('button');
+          sb.type = 'button';
+          sb.className = 'btn-flat';
+          sb.style.fontSize = '12px';
+          sb.textContent = ws.name + ' ↗';
+          sb.title = ws.tag + ' · ' + ws.url;
+          sb.addEventListener('click', () => window.open(ws.url, '_blank', 'noopener'));
+          sitesGrid.appendChild(sb);
+        }
+        sitesRow.appendChild(sitesGrid);
+        stCard.appendChild(sitesRow);
+        wrap.appendChild(stCard);
+
+        // 1.5 Lazy-User 30-Second Step-by-Step Guide Card
+        const GUIDE_LS_KEY = 'agent_room_wb_guide_collapsed';
+        let guideCollapsed = false;
+        try { guideCollapsed = localStorage.getItem(GUIDE_LS_KEY) === '1'; } catch {}
+
+        const guideCard = document.createElement('div');
+        guideCard.className = 'set-card';
+        const gHead = document.createElement('div');
+        gHead.className = 'set-row';
+        gHead.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">懒人 30 秒上手教程（首次 4 步，以后每天一键用）</div>' +
+            '<div class="set-desc">浏览器安全机制禁止网页静默装插件，所以第 2 步需要手动点 3 下（只需装这一次，以后永久自动生效）</div>' +
+          '</div>';
+        const toggleGuideBtn = document.createElement('button');
+        toggleGuideBtn.type = 'button';
+        toggleGuideBtn.className = 'btn-flat';
+        toggleGuideBtn.textContent = guideCollapsed ? '展开教程' : '收起教程';
+        gHead.appendChild(toggleGuideBtn);
+        guideCard.appendChild(gHead);
+
+        const gBody = document.createElement('div');
+        gBody.style.cssText = 'display:' + (guideCollapsed ? 'none' : 'flex') + ';flex-direction:column;gap:10px;padding:12px 16px 16px;border-top:1px solid var(--wx-border-light);font-size:12.5px;line-height:1.6;color:var(--wx-text);';
+
+        toggleGuideBtn.addEventListener('click', () => {
+          guideCollapsed = !guideCollapsed;
+          try { localStorage.setItem(GUIDE_LS_KEY, guideCollapsed ? '1' : '0'); } catch {}
+          gBody.style.display = guideCollapsed ? 'none' : 'flex';
+          toggleGuideBtn.textContent = guideCollapsed ? '展开教程' : '收起教程';
+        });
+
+        function makeCopyBtn(label, textToCopy) {
+          const b = document.createElement('button');
+          b.type = 'button';
+          b.className = 'btn-flat';
+          b.style.fontSize = '12px';
+          b.textContent = label;
+          b.addEventListener('click', async () => {
+            try { await navigator.clipboard.writeText(textToCopy); } catch {}
+            b.textContent = '已复制 ✓';
+            setTimeout(() => { b.textContent = label; }, 1400);
+          });
+          return b;
+        }
+
+        function makeGuideStep(num, title, doneFlag, descText, actions) {
+          const box = document.createElement('div');
+          box.style.cssText = 'padding:10px 12px;border-radius:8px;background:var(--wx-bg);border:1px solid var(--wx-border-light);display:flex;flex-direction:column;gap:6px;';
+          const top = document.createElement('div');
+          top.style.cssText = 'display:flex;align-items:center;gap:8px;flex-wrap:wrap;';
+          const numBadge = document.createElement('span');
+          numBadge.style.cssText = 'width:20px;height:20px;border-radius:50%;display:inline-flex;align-items:center;justify-content:center;font-size:11.5px;font-weight:700;flex-shrink:0;' +
+            (doneFlag ? 'background:#07C160;color:#fff;' : 'background:var(--wx-border);color:var(--wx-text);');
+          numBadge.textContent = doneFlag ? '✓' : String(num);
+          const ttl = document.createElement('b');
+          ttl.style.fontSize = '13px';
+          ttl.textContent = '第 ' + num + ' 步 · ' + title;
+          top.append(numBadge, ttl);
+          if (doneFlag) {
+            const okTag = document.createElement('span');
+            okTag.className = 'badge-proactive';
+            okTag.textContent = '已就绪';
+            top.appendChild(okTag);
+          }
+          box.appendChild(top);
+          const dEl = document.createElement('div');
+          dEl.style.cssText = 'color:var(--wx-muted);font-size:12px;white-space:pre-line;';
+          dEl.textContent = descText;
+          box.appendChild(dEl);
+          if (actions && actions.length) {
+            const row = document.createElement('div');
+            row.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;';
+            actions.forEach((el) => row.appendChild(el));
+            box.appendChild(row);
+          }
+          return box;
+        }
+
+        // Step 1
+        const s1Acts = [];
+        if (!st.bridgeOnline && st.bridgeScriptExists) {
+          const b1 = document.createElement('button');
+          b1.type = 'button';
+          b1.className = 'btn-send';
+          b1.style.fontSize = '12px';
+          b1.textContent = '一键启动本地工具桥';
+          b1.addEventListener('click', async () => {
+            b1.disabled = true;
+            b1.textContent = '启动中…';
+            try {
+              const res = await apiFetch('/api/web-bridge/start', { method: 'POST' });
+              const data = await res.json();
+              if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+              renderWebBridgeUI(data, data.bridgeOnline ? '本地工具桥已启动 ✓' : '已尝试启动，请稍后刷新', !data.bridgeOnline);
+            } catch (e) {
+              renderWebBridgeUI(st, '启动失败：' + (e.message || e), true);
+            }
+          });
+          s1Acts.push(b1);
+        }
+        gBody.appendChild(makeGuideStep(
+          1,
+          '启动本机工具桥（可一键启动，双击 start_room.bat 也会自动一起开）',
+          Boolean(st.bridgeOnline),
+          st.bridgeOnline
+            ? '本地工具桥已在 127.0.0.1:' + (st.bridgePort || 8766) + ' 运行中，直接看第 2 步！'
+            : '点击下方按钮直接启动本地工具桥（以后双击 start_room.bat 启动聊天室时会自动一起拉起，不用手动开终端）。',
+          s1Acts
+        ));
+
+        // Step 2
+        const openDirBtn = document.createElement('button');
+        openDirBtn.type = 'button';
+        openDirBtn.className = 'btn-send';
+        openDirBtn.style.fontSize = '12px';
+        openDirBtn.textContent = '打开插件文件夹';
+        openDirBtn.addEventListener('click', async () => {
+          try {
+            const res = await apiFetch('/api/web-bridge/open-ext-dir', { method: 'POST' });
+            const data = await res.json();
+            if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+            openDirBtn.textContent = '已打开文件夹 ✓';
+            setTimeout(() => { openDirBtn.textContent = '打开插件文件夹'; }, 1600);
+          } catch (e) {
+            renderWebBridgeUI(st, '无法直接打开文件夹：' + (e.message || e), true);
+          }
+        });
+        const dlZipBtn = document.createElement('a');
+        dlZipBtn.className = 'btn-flat';
+        dlZipBtn.style.cssText = 'font-size:12px;text-decoration:none;display:inline-flex;align-items:center;';
+        dlZipBtn.href = SERVER + '/api/web-bridge/extension.zip';
+        dlZipBtn.textContent = '下载插件 ZIP 包';
+        gBody.appendChild(makeGuideStep(
+          2,
+          '安装浏览器扩展（只装这一次，以后永久免装）',
+          false,
+          '① 复制下面的扩展页地址，粘贴到浏览器地址栏回车打开（Edge 或 Chrome 均可）\n' +
+          '② 打开页面右上角的「开发人员模式」开关\n' +
+          '③ 点击「加载解压缩的扩展」，选择插件目录：' + (st.extensionDir || 'web_bridge_extension') + '\n' +
+          '（注：以后如果更新了插件代码，在同一页面点一下该扩展的刷新图标即可）',
+          [
+            makeCopyBtn('复制 edge://extensions', 'edge://extensions'),
+            makeCopyBtn('复制 chrome://extensions', 'chrome://extensions'),
+            openDirBtn,
+            makeCopyBtn('复制插件目录路径', st.extensionDir || ''),
+            dlZipBtn,
+          ]
+        ));
+
+        // Step 3
+        const dirCnt = (cfg.allowedDirs || []).length;
+        const agCnt = Object.keys(agents).length;
+        gBody.appendChild(makeGuideStep(
+          3,
+          '在下方指定工作区与权限（支持无审批模式）',
+          dirCnt > 0,
+          '当前已授权 ' + dirCnt + ' 个全局工作区' + (agCnt ? ('、' + agCnt + ' 个独立网页 Agent 配置') : '') + '。\n' +
+          '• 想让 DeepSeek 只碰某个项目文件夹？在下方点「+ DeepSeek」→「浏览文件夹」选定即可，越界目录会被 403 彻底拦住。\n' +
+          '• 嫌改代码每次都要点确认？打开「无审批模式」开关即可自动放行（改完立刻生效，无需重启）。',
+          []
+        ));
+
+        // Step 4
+        const openDsBtn = document.createElement('button');
+        openDsBtn.type = 'button';
+        openDsBtn.className = 'btn-send';
+        openDsBtn.style.fontSize = '12px';
+        openDsBtn.textContent = '打开 DeepSeek 网页版 ↗';
+        openDsBtn.addEventListener('click', () => window.open('https://chat.deepseek.com', '_blank', 'noopener'));
+        gBody.appendChild(makeGuideStep(
+          4,
+          '进入任意支持的网页 AI，点一下绿色按钮开用！',
+          false,
+          '① 打开上方任意网页 AI（DeepSeek / 元宝 / Kimi / 千问 / 豆包 / 智谱 / ChatGPT / Claude / Gemini / Grok），右上角会出现「本地工具桥 · 平台名」浮窗，看到绿灯「在线」就通了\n' +
+          '② 点浮窗里的绿色按钮「一键注入本地工具能力」，等它回复「本地工具桥已就绪」\n' +
+          '③ 直接对它说话即可，例如：「帮我看看当前目录里有哪些文件」或「读一下 requirements.txt」\n' +
+          '④ 想拉它进群？把浮窗里的「双向接入 Agent_Room 群聊」打勾，在聊天室里 @它的Agent名 就会自动回话！',
+          [openDsBtn]
+        ));
+
+        guideCard.appendChild(gBody);
+        wrap.appendChild(guideCard);
+
+        // Helper: render a directory list + add row
+        function buildDirEditor(dirsList, onChangeDirs, emptyTip) {
+          const box = document.createElement('div');
+          box.style.cssText = 'display:flex;flex-direction:column;gap:6px;width:100%;';
+
+          if (!dirsList.length) {
+            const em = document.createElement('div');
+            em.style.cssText = 'font-size:12px;color:var(--wx-muted);padding:6px 10px;background:var(--wx-bg);border-radius:6px;';
+            em.textContent = emptyTip || '未指定专属目录（将自动继承下方全局默认工作区）';
+            box.appendChild(em);
+          } else {
+            dirsList.forEach((d, idx) => {
+              const item = document.createElement('div');
+              item.style.cssText = 'display:flex;align-items:center;gap:6px;padding:7px 10px;background:var(--wx-bg);border:1px solid var(--wx-border-light);border-radius:6px;flex-wrap:wrap;';
+              const tag = document.createElement('span');
+              tag.className = idx === 0 ? 'badge-proactive' : 'badge-suffix';
+              tag.textContent = idx === 0 ? '首选' : ('#' + (idx + 1));
+              const pTxt = document.createElement('span');
+              pTxt.style.cssText = 'flex:1;min-width:140px;font-family:monospace;font-size:12px;word-break:break-all;color:var(--wx-text);';
+              pTxt.textContent = d;
+              item.append(tag, pTxt);
+              if (dirExists[d] === false) {
+                const warn = document.createElement('span');
+                warn.style.cssText = 'font-size:11px;color:#FA5151;';
+                warn.textContent = '目录不存在';
+                item.appendChild(warn);
+              }
+              if (idx > 0) {
+                const topBtn = document.createElement('button');
+                topBtn.type = 'button';
+                topBtn.className = 'btn-flat';
+                topBtn.style.fontSize = '11.5px';
+                topBtn.textContent = '设为首选';
+                topBtn.addEventListener('click', () => {
+                  const next = [d, ...dirsList.filter((x) => x !== d)];
+                  onChangeDirs(next);
+                });
+                item.appendChild(topBtn);
+              }
+              const delBtn = document.createElement('button');
+              delBtn.type = 'button';
+              delBtn.className = 'btn-flat';
+              delBtn.style.cssText = 'font-size:11.5px;color:#FA5151;';
+              delBtn.textContent = '移除';
+              delBtn.addEventListener('click', () => {
+                onChangeDirs(dirsList.filter((x) => x !== d));
+              });
+              item.appendChild(delBtn);
+              box.appendChild(item);
+            });
+          }
+
+          const addRow = document.createElement('div');
+          addRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;margin-top:2px;';
+          const inp = document.createElement('input');
+          inp.type = 'text';
+          inp.className = 'set-inp';
+          inp.style.cssText = 'flex:1;min-width:200px;font-family:monospace;';
+          inp.placeholder = '输入绝对路径，或点击右侧「浏览文件夹」选择…';
+          const browseBtn = document.createElement('button');
+          browseBtn.type = 'button';
+          browseBtn.className = 'btn-flat';
+          browseBtn.textContent = '浏览文件夹';
+          browseBtn.addEventListener('click', () => {
+            openFolderPicker(dirsList[0] || st.baseDir || '', (picked) => {
+              if (!dirsList.includes(picked)) onChangeDirs([...dirsList, picked]);
+            });
+          });
+          const addBtn = document.createElement('button');
+          addBtn.type = 'button';
+          addBtn.className = 'btn-send';
+          addBtn.textContent = '添加目录';
+          const submitAdd = () => {
+            const v = inp.value.trim();
+            if (!v) return;
+            if (!dirsList.includes(v)) onChangeDirs([...dirsList, v]);
+          };
+          addBtn.addEventListener('click', submitAdd);
+          inp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); submitAdd(); } });
+          addRow.append(inp, browseBtn, addBtn);
+          box.appendChild(addRow);
+          return box;
+        }
+
+        // 2. Per-Agent Dedicated Workspaces Card
+        const agCard = document.createElement('div');
+        agCard.className = 'set-card';
+        const agHead = document.createElement('div');
+        agHead.className = 'set-row-col';
+        agHead.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">按网页 Agent 指定独立工作区与权限</div>' +
+            '<div class="set-desc">名称需与浏览器浮窗里的「Agent名」一致（例如 DeepSeek）。可以为不同网页 AI 隔离各自的项目目录，并单独开启无审批模式或只读模式</div>' +
+          '</div>';
+
+        const addAgRow = document.createElement('div');
+        addAgRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;';
+        const newAgInp = document.createElement('input');
+        newAgInp.type = 'text';
+        newAgInp.className = 'set-inp';
+        newAgInp.style.cssText = 'flex:1;min-width:160px;';
+        newAgInp.placeholder = '输入网页 Agent 名称（如 DeepSeek、Kimi网页）';
+        const addAgBtn = document.createElement('button');
+        addAgBtn.type = 'button';
+        addAgBtn.className = 'btn-send';
+        addAgBtn.textContent = '+ 添加配置';
+        function addNamedAgent(rawName) {
+          const nm = String(rawName || '').trim();
+          if (!nm) return;
+          if (agents[nm]) {
+            renderWebBridgeUI(st, '「' + nm + '」已在下方列表中', false);
+            return;
+          }
+          const nextAgents = {
+            ...agents,
+            [nm]: {
+              dirs: [...(cfg.allowedDirs || [])],
+              allowRunCommand: cfg.allowRunCommand !== false,
+              readOnly: false,
+              autoApprove: Boolean(cfg.autoApprove),
+              note: '',
+            },
+          };
+          commitWebBridge({ agentWorkspaces: nextAgents }, '已添加网页 Agent「' + nm + '」工作区配置');
+        }
+        addAgBtn.addEventListener('click', () => addNamedAgent(newAgInp.value));
+        newAgInp.addEventListener('keydown', (e) => { if (e.key === 'Enter') { e.preventDefault(); addNamedAgent(newAgInp.value); } });
+        addAgRow.append(newAgInp, addAgBtn);
+
+        const presetsRow = document.createElement('div');
+        presetsRow.style.cssText = 'display:flex;gap:6px;flex-wrap:wrap;align-items:center;font-size:12px;color:var(--wx-muted);';
+        presetsRow.innerHTML = '<span>快速添加：</span>';
+        for (const pname of (st.presetAgents || ['DeepSeek', 'Kimi网页', '豆包网页'])) {
+          if (agents[pname]) continue;
+          const pb = document.createElement('button');
+          pb.type = 'button';
+          pb.className = 'btn-flat';
+          pb.style.fontSize = '12px';
+          pb.textContent = '+ ' + pname;
+          pb.addEventListener('click', () => addNamedAgent(pname));
+          presetsRow.appendChild(pb);
+        }
+        agHead.append(addAgRow, presetsRow);
+        agCard.appendChild(agHead);
+
+        const agentKeys = Object.keys(agents);
+        if (!agentKeys.length) {
+          const emptyRow = document.createElement('div');
+          emptyRow.className = 'set-row';
+          emptyRow.innerHTML = '<div class="set-info"><div class="set-desc">暂未给单个网页 Agent 单独指定工作区——目前所有网页 Agent 均使用下方「全局默认工作区」。点击上方「+ DeepSeek」即可为其指定独立目录与无审批模式。</div></div>';
+          agCard.appendChild(emptyRow);
+        } else {
+          for (const agName of agentKeys) {
+            const ac = agents[agName] || {};
+            const acDirs = Array.isArray(ac.dirs) ? ac.dirs : [];
+            const row = document.createElement('div');
+            row.className = 'set-row-col';
+            row.style.gap = '10px';
+
+            const top = document.createElement('div');
+            top.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;';
+            const left = document.createElement('div');
+            left.style.cssText = 'display:flex;align-items:center;gap:6px;flex-wrap:wrap;';
+            const titleEl = document.createElement('span');
+            titleEl.style.cssText = 'font-weight:600;font-size:14px;color:var(--wx-text);';
+            titleEl.textContent = agName;
+            const srcBadge = document.createElement('span');
+            srcBadge.className = acDirs.length ? 'badge-proactive' : 'badge-suffix';
+            srcBadge.textContent = acDirs.length ? '独立工作区' : '继承全局';
+            left.append(titleEl, srcBadge);
+            if (ac.readOnly) {
+              const roB = document.createElement('span');
+              roB.className = 'badge-suffix';
+              roB.textContent = '仅只读';
+              left.appendChild(roB);
+            } else if (ac.autoApprove) {
+              const aaB = document.createElement('span');
+              aaB.style.cssText = 'font-size:11px;padding:1px 6px;border-radius:4px;background:#FFF7E6;color:#D46B08;border:1px solid #FFD591;';
+              aaB.textContent = '无审批模式';
+              left.appendChild(aaB);
+            } else {
+              const sfB = document.createElement('span');
+              sfB.className = 'badge-suffix';
+              sfB.textContent = '写入需审批';
+              left.appendChild(sfB);
+            }
+
+            const rmAgBtn = document.createElement('button');
+            rmAgBtn.type = 'button';
+            rmAgBtn.className = 'btn-flat';
+            rmAgBtn.style.cssText = 'font-size:12px;color:#FA5151;';
+            rmAgBtn.textContent = '删除配置';
+            rmAgBtn.addEventListener('click', () => {
+              const nextAgents = { ...agents };
+              delete nextAgents[agName];
+              commitWebBridge({ agentWorkspaces: nextAgents }, '已移除「' + agName + '」独立配置');
+            });
+            top.append(left, rmAgBtn);
+            row.appendChild(top);
+
+            function patchThisAgent(partial, msg) {
+              const nextAgents = {
+                ...agents,
+                [agName]: {
+                  dirs: acDirs,
+                  allowRunCommand: ac.allowRunCommand !== false,
+                  readOnly: Boolean(ac.readOnly),
+                  autoApprove: Boolean(ac.autoApprove),
+                  note: ac.note || '',
+                  ...partial,
+                },
+              };
+              commitWebBridge({ agentWorkspaces: nextAgents }, msg);
+            }
+
+            row.appendChild(buildDirEditor(
+              acDirs,
+              (nextDirs) => patchThisAgent({ dirs: nextDirs }, '已更新「' + agName + '」工作区目录'),
+              '当前未指定目录，将自动继承下方全局默认工作区'
+            ));
+
+            // Permission toggles for this agent
+            const permGrid = document.createElement('div');
+            permGrid.style.cssText = 'display:flex;flex-direction:column;gap:8px;padding:8px 10px;background:var(--wx-bg);border-radius:8px;';
+
+            function addPermLine(lbl, desc, checked, onToggle) {
+              const l = document.createElement('div');
+              l.style.cssText = 'display:flex;align-items:center;justify-content:space-between;gap:12px;';
+              l.innerHTML = '<div class="set-info"><div class="set-lbl" style="font-size:13px;"></div><div class="set-desc"></div></div>';
+              l.querySelector('.set-lbl').textContent = lbl;
+              l.querySelector('.set-desc').textContent = desc;
+              l.appendChild(makeWxSwitch(checked, onToggle).el);
+              permGrid.appendChild(l);
+            }
+
+            addPermLine(
+              '无审批模式（免弹窗自动执行）',
+              '开启后，该网页 Agent 写文件、改代码、跑命令直接放行，无需在浏览器浮窗点确认（仍严格限制在上方工作区内）',
+              Boolean(ac.autoApprove),
+              (v) => patchThisAgent({ autoApprove: v }, '已为「' + agName + '」' + (v ? '开启无审批模式' : '恢复安全审批模式'))
+            );
+            addPermLine(
+              '只读模式',
+              '开启后仅允许查看目录与读取/搜索文件，彻底禁止写文件、改代码和终端命令',
+              Boolean(ac.readOnly),
+              (v) => patchThisAgent({ readOnly: v }, '已为「' + agName + '」' + (v ? '开启只读保护' : '解除只读保护'))
+            );
+            addPermLine(
+              '允许执行终端命令（run_command）',
+              '关闭后该 Agent 只能读写文件，无法调用 PowerShell / Shell',
+              ac.allowRunCommand !== false,
+              (v) => patchThisAgent({ allowRunCommand: v }, '已更新「' + agName + '」命令执行权限')
+            );
+            row.appendChild(permGrid);
+            agCard.appendChild(row);
+          }
+        }
+        wrap.appendChild(agCard);
+
+        // 3. Global Default Workspaces & Policy Card
+        const gCard = document.createElement('div');
+        gCard.className = 'set-card';
+        const gDirsRow = document.createElement('div');
+        gDirsRow.className = 'set-row-col';
+        gDirsRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">全局默认授权工作区（白名单兜底）</div>' +
+            '<div class="set-desc">当网页 Agent 未配置专属工作区时，默认可访问以下目录；排在第一位的目录作为相对路径根目录</div>' +
+          '</div>';
+        gDirsRow.appendChild(buildDirEditor(
+          cfg.allowedDirs || [],
+          (nextDirs) => commitWebBridge({ allowedDirs: nextDirs }, '已更新全局默认工作区'),
+          '请至少添加一个有效目录'
+        ));
+        gCard.appendChild(gDirsRow);
+
+        const gAutoRow = document.createElement('div');
+        gAutoRow.className = 'set-row';
+        gAutoRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">全局默认：无审批模式</div>' +
+            '<div class="set-desc">未单独配置的网页 Agent 默认是否跳过浮窗手动审批直接执行写入/命令</div>' +
+          '</div>';
+        gAutoRow.appendChild(makeWxSwitch(Boolean(cfg.autoApprove), (v) => {
+          commitWebBridge({ autoApprove: v }, v ? '已开启全局无审批模式' : '已恢复全局安全审批模式');
+        }).el);
+        gCard.appendChild(gAutoRow);
+
+        const gCmdRow = document.createElement('div');
+        gCmdRow.className = 'set-row';
+        gCmdRow.innerHTML =
+          '<div class="set-info">' +
+            '<div class="set-lbl">全局默认：允许执行终端命令（run_command）</div>' +
+            '<div class="set-desc">关闭后未单独配置的网页 Agent 将不能运行本地命令</div>' +
+          '</div>';
+        gCmdRow.appendChild(makeWxSwitch(cfg.allowRunCommand !== false, (v) => {
+          commitWebBridge({ allowRunCommand: v }, v ? '已允许全局命令执行' : '已禁用全局命令执行');
+        }).el);
+        gCard.appendChild(gCmdRow);
+
+        wrap.appendChild(gCard);
+      }
+
+      async function loadWebBridgeStatus() {
+        try {
+          const res = await apiFetch('/api/web-bridge/status', { cache: 'no-store' });
+          const data = await res.json();
+          if (!res.ok) throw new Error(data.detail || ('HTTP ' + res.status));
+          renderWebBridgeUI(data, '', false);
+        } catch (e) {
+          wrap.innerHTML = '<div class="set-card"><div class="set-row"><div class="set-info"><div class="set-lbl" style="color:#FA5151;">读取网页 AI 工作区配置失败</div><div class="set-desc">' + (e.message || '请确认 server.py 已更新并重启') + '</div></div></div></div>';
+        }
+      }
+
+      loadWebBridgeStatus();
       return;
     }
 

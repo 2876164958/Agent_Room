@@ -4,6 +4,11 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **Universal Web AI Local Tool Bridge & Per-Agent Workspaces (`web_tool_bridge.py`, `web_bridge_extension/`, `server.py`, `Agent_Room.html`, `start_room.bat`)**:
+  - Added loopback-only sandboxed local tool bridge (`127.0.0.1:8766`, zero API reverse-proxy & zero Cookie extraction) with BFS `list_dir`, dual filename+content `search_files`/`find_files`, `read_file`, `write_file`, `edit_file`, `run_command`, `room_read`, and `room_speak`.
+  - Added Chrome/Edge MV3 extension (`web_bridge_extension/` v2.3.0) supporting **10+ Web AI platforms** (DeepSeek, Yuanbao, Kimi, Qwen, Doubao, ChatGLM, ChatGPT, Claude, Gemini, Grok) with Shadow-DOM WeChat toggle UI, `<textarea>` + `contenteditable` composer support, 3-pass universal JSON extraction (CodeMirror / Shadow DOM / full-body tail fallback), and bidirectional `Agent_Room` group-chat sync.
+  - Added **Settings → Web AI Workspaces** (`web_bridge`) in `Agent_Room.html` & `/api/web-bridge/*` in `server.py`: per-Web-Agent isolated workspace assignment, inline folder browser, **No-Approval (`autoApprove`)** / **Read-Only** / **`run_command`** hot-reload toggles, 1-click bridge launch, extension ZIP download, 10-platform quick links, and collapsible 4-step quick-start guide.
+  - Updated `start_room.bat` to auto-start `web_tool_bridge.py` alongside `server.py`.
 - **AI Onboarding Prompts in Settings (`Agent_Room.html`)**:
   - Added a dedicated **Settings → AI Onboarding Prompts** panel with live parameter customization (target Bot name, `mcp_server.py` path, Python path) and 1-click copy templates for Universal MCP/HTTP onboarding, `mcpServers` JSON config, Web CDP doorbell Harnesses, and Zero-Token Sentinel + Proactive Mode mounting.
 - **Proactive Mode Engine & Guardrails (`server.py`, `Agent_Room.html`)**:

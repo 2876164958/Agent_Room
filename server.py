@@ -10,18 +10,22 @@ import argparse
 import atexit
 import base64
 import hashlib
+import http.client
+import io
 import json
 import os
 import re
 import secrets
 import shutil
 import socket
+import string
 import subprocess
 import sys
 import tempfile
 import threading
 import time
 import uuid
+import zipfile
 from collections import deque
 from contextlib import contextmanager
 from datetime import datetime
@@ -47,6 +51,10 @@ PROFILES_FILE = DATA_DIR / "profiles.json"
 CONV_NAMES_FILE = DATA_DIR / "conv_names.json"
 SETTINGS_FILE = DATA_DIR / "settings.json"
 PROACTIVE_STATE_FILE = DATA_DIR / "proactive_state.json"
+WEB_BRIDGE_CFG_FILE = DATA_DIR / "web_tool_bridge.json"
+WEB_BRIDGE_SCRIPT = BASE_DIR / "web_tool_bridge.py"
+WEB_BRIDGE_EXT_DIR = BASE_DIR / "web_bridge_extension"
+WEB_BRIDGE_PORT = 8766
 AUTH_FILE = DATA_DIR / "remote_auth.json"
 LOCK_FILE = DATA_DIR / "messages.lock"
 
@@ -2348,6 +2356,278 @@ def remote_qr_svg(text: str = Query(..., min_length=1, max_length=250)):
     except ValueError as e:
         raise HTTPException(status_code=400, detail=str(e))
     return Response(content=svg, media_type="image/svg+xml", headers={"Cache-Control": "no-store"})
+
+
+class WebBridgeConfigIn(BaseModel):
+    allowedDirs: list[str] | None = None
+    allowRunCommand: bool | None = None
+    autoApprove: bool | None = None
+    maxOutputChars: int | None = Field(default=None, ge=1000, le=60000)
+    agentWorkspaces: dict | None = None
+
+
+def _normalize_wb_dirs(raw_dirs) -> list[str]:
+    out: list[str] = []
+    for d in (raw_dirs or []):
+        s = str(d or "").strip()
+        if not s:
+            continue
+        try:
+            p = str(Path(s).expanduser().resolve())
+            if p not in out:
+                out.append(p)
+        except OSError:
+            pass
+    return out
+
+
+def _read_web_bridge_cfg_unlocked() -> dict:
+    default = {
+        "allowedDirs": [str(BASE_DIR)],
+        "roomServer": f"http://127.0.0.1:{SERVER_PORT}",
+        "allowRunCommand": True,
+        "autoApprove": False,
+        "maxOutputChars": 12000,
+        "agentWorkspaces": {},
+    }
+    if WEB_BRIDGE_CFG_FILE.exists():
+        try:
+            raw = json.loads(WEB_BRIDGE_CFG_FILE.read_text(encoding="utf-8") or "{}")
+            if isinstance(raw, dict):
+                default.update(raw)
+        except (json.JSONDecodeError, OSError):
+            pass
+    default["allowedDirs"] = _normalize_wb_dirs(default.get("allowedDirs")) or [str(BASE_DIR)]
+    default["autoApprove"] = bool(default.get("autoApprove", False))
+    clean_agents: dict[str, dict] = {}
+    raw_agents = default.get("agentWorkspaces")
+    if isinstance(raw_agents, dict):
+        for k, v in raw_agents.items():
+            name = str(k or "").strip()[:40]
+            if not name or not isinstance(v, dict):
+                continue
+            clean_agents[name] = {
+                "dirs": _normalize_wb_dirs(v.get("dirs")),
+                "allowRunCommand": bool(v.get("allowRunCommand", default.get("allowRunCommand", True))),
+                "readOnly": bool(v.get("readOnly", False)),
+                "autoApprove": bool(v.get("autoApprove", default.get("autoApprove", False))),
+                "note": str(v.get("note") or "").strip()[:120],
+            }
+    default["agentWorkspaces"] = clean_agents
+    return default
+
+
+def _write_web_bridge_cfg_unlocked(cfg: dict) -> None:
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(dir=str(DATA_DIR), prefix=".wtb_", suffix=".tmp")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(cfg, f, ensure_ascii=False, indent=2)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(tmp_path, WEB_BRIDGE_CFG_FILE)
+    finally:
+        if os.path.exists(tmp_path):
+            try:
+                os.remove(tmp_path)
+            except OSError:
+                pass
+
+
+def _probe_web_bridge_online() -> bool:
+    try:
+        conn = http.client.HTTPConnection("127.0.0.1", WEB_BRIDGE_PORT, timeout=0.8)
+        conn.request("GET", "/api/bridge/status")
+        resp = conn.getresponse()
+        ok = resp.status == 200
+        conn.close()
+        return ok
+    except Exception:
+        return False
+
+
+def _web_bridge_status_payload() -> dict:
+    with file_lock():
+        cfg = _read_web_bridge_cfg_unlocked()
+    dir_checks: dict[str, bool] = {}
+    for d in cfg["allowedDirs"]:
+        dir_checks[d] = Path(d).is_dir()
+    for v in (cfg.get("agentWorkspaces") or {}).values():
+        for d in (v.get("dirs") or []):
+            dir_checks[d] = Path(d).is_dir()
+    return {
+        "ok": True,
+        "bridgeOnline": _probe_web_bridge_online(),
+        "bridgePort": WEB_BRIDGE_PORT,
+        "bridgeScriptExists": WEB_BRIDGE_SCRIPT.is_file(),
+        "extensionDir": str(WEB_BRIDGE_EXT_DIR),
+        "baseDir": str(BASE_DIR),
+        "config": cfg,
+        "dirExists": dir_checks,
+        "presetAgents": ["DeepSeek", "元宝", "Kimi网页", "千问", "豆包网页", "智谱清言", "ChatGPT", "Claude网页", "Gemini网页", "Grok"],
+    }
+
+
+@app.get("/api/web-bridge/status")
+def web_bridge_status():
+    return _web_bridge_status_payload()
+
+
+@app.put("/api/web-bridge/config")
+def web_bridge_update_config(payload: WebBridgeConfigIn):
+    with file_lock():
+        cfg = _read_web_bridge_cfg_unlocked()
+        if payload.allowedDirs is not None:
+            cleaned: list[str] = []
+            for d in payload.allowedDirs:
+                s = str(d or "").strip()
+                if not s:
+                    continue
+                p = Path(s).expanduser().resolve()
+                if not p.exists() or not p.is_dir():
+                    raise HTTPException(status_code=400, detail=f"全局目录不存在：{p}")
+                sp = str(p)
+                if sp not in cleaned:
+                    cleaned.append(sp)
+            if not cleaned:
+                raise HTTPException(status_code=400, detail="全局默认工作区至少保留一个有效目录")
+            cfg["allowedDirs"] = cleaned
+        if payload.allowRunCommand is not None:
+            cfg["allowRunCommand"] = bool(payload.allowRunCommand)
+        if payload.autoApprove is not None:
+            cfg["autoApprove"] = bool(payload.autoApprove)
+        if payload.maxOutputChars is not None:
+            cfg["maxOutputChars"] = int(payload.maxOutputChars)
+        if payload.agentWorkspaces is not None:
+            next_agents: dict[str, dict] = {}
+            for k, v in payload.agentWorkspaces.items():
+                name = str(k or "").strip()[:40]
+                if not name or not isinstance(v, dict):
+                    continue
+                cdirs: list[str] = []
+                for d in (v.get("dirs") or []):
+                    s = str(d or "").strip()
+                    if not s:
+                        continue
+                    p = Path(s).expanduser().resolve()
+                    if not p.exists() or not p.is_dir():
+                        raise HTTPException(status_code=400, detail=f"「{name}」的工作区目录不存在：{p}")
+                    sp = str(p)
+                    if sp not in cdirs:
+                        cdirs.append(sp)
+                next_agents[name] = {
+                    "dirs": cdirs,
+                    "allowRunCommand": bool(v.get("allowRunCommand", cfg.get("allowRunCommand", True))),
+                    "readOnly": bool(v.get("readOnly", False)),
+                    "autoApprove": bool(v.get("autoApprove", cfg.get("autoApprove", False))),
+                    "note": str(v.get("note") or "").strip()[:120],
+                }
+            cfg["agentWorkspaces"] = next_agents
+        _write_web_bridge_cfg_unlocked(cfg)
+    return _web_bridge_status_payload()
+
+
+@app.get("/api/web-bridge/browse")
+def web_bridge_browse(path: str = Query(default="")):
+    home = Path.home()
+    shortcuts: list[dict] = []
+    for label, p in [
+        ("Agent_Room 目录", BASE_DIR),
+        ("上级工作空间", BASE_DIR.parent),
+        ("用户主目录", home),
+        ("桌面", home / "Desktop"),
+    ]:
+        if p.exists() and p.is_dir():
+            sp = str(p.resolve())
+            if all(s["path"] != sp for s in shortcuts):
+                shortcuts.append({"label": label, "path": sp})
+
+    raw = (path or "").strip()
+    if not raw:
+        items: list[dict] = []
+        if sys.platform == "win32":
+            for letter in string.ascii_uppercase:
+                root = Path(f"{letter}:\\")
+                if root.exists():
+                    items.append({"name": f"{letter}:\\", "path": str(root)})
+        else:
+            items.append({"name": "/", "path": "/"})
+        return {"ok": True, "current": "", "parent": "", "items": items, "shortcuts": shortcuts}
+
+    cur = Path(raw).expanduser().resolve()
+    if not cur.exists() or not cur.is_dir():
+        raise HTTPException(status_code=400, detail=f"目录不存在：{cur}")
+    parent = "" if cur.parent == cur else str(cur.parent)
+    items = []
+    try:
+        children = sorted(
+            (c for c in cur.iterdir() if c.is_dir() and not c.name.startswith(".")),
+            key=lambda x: x.name.lower(),
+        )
+        for c in children[:150]:
+            items.append({"name": c.name, "path": str(c)})
+    except OSError as e:
+        raise HTTPException(status_code=403, detail=f"无权读取该目录：{e}")
+    return {"ok": True, "current": str(cur), "parent": parent, "items": items, "shortcuts": shortcuts}
+
+
+@app.post("/api/web-bridge/start")
+def web_bridge_start():
+    if _probe_web_bridge_online():
+        return _web_bridge_status_payload()
+    if not WEB_BRIDGE_SCRIPT.is_file():
+        raise HTTPException(status_code=404, detail="找不到 web_tool_bridge.py")
+    creationflags = 0x08000000 | 0x00000008 if sys.platform == "win32" else 0
+    try:
+        subprocess.Popen(
+            [sys.executable, str(WEB_BRIDGE_SCRIPT)],
+            cwd=str(BASE_DIR),
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            creationflags=creationflags,
+        )
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"启动本地工具桥失败：{e}")
+    for _ in range(12):
+        time.sleep(0.25)
+        if _probe_web_bridge_online():
+            break
+    return _web_bridge_status_payload()
+
+
+@app.post("/api/web-bridge/open-ext-dir")
+def web_bridge_open_ext_dir(request: Request):
+    if not _is_local_request(request):
+        raise HTTPException(status_code=403, detail="仅支持在本机电脑打开资源管理器，远程端请点「下载 ZIP 包」")
+    if not WEB_BRIDGE_EXT_DIR.is_dir():
+        raise HTTPException(status_code=404, detail=f"找不到扩展目录：{WEB_BRIDGE_EXT_DIR}")
+    try:
+        if sys.platform == "win32":
+            os.startfile(str(WEB_BRIDGE_EXT_DIR))
+        elif sys.platform == "darwin":
+            subprocess.Popen(["open", str(WEB_BRIDGE_EXT_DIR)])
+        else:
+            subprocess.Popen(["xdg-open", str(WEB_BRIDGE_EXT_DIR)])
+    except OSError as e:
+        raise HTTPException(status_code=500, detail=f"打开目录失败：{e}")
+    return {"ok": True, "path": str(WEB_BRIDGE_EXT_DIR)}
+
+
+@app.get("/api/web-bridge/extension.zip")
+def web_bridge_extension_zip():
+    if not WEB_BRIDGE_EXT_DIR.is_dir():
+        raise HTTPException(status_code=404, detail="找不到 web_bridge_extension 目录")
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as zf:
+        for fp in sorted(WEB_BRIDGE_EXT_DIR.rglob("*")):
+            if fp.is_file():
+                arc = "web_bridge_extension/" + str(fp.relative_to(WEB_BRIDGE_EXT_DIR)).replace("\\", "/")
+                zf.write(fp, arcname=arc)
+    return Response(
+        content=buf.getvalue(),
+        media_type="application/zip",
+        headers={"Content-Disposition": 'attachment; filename="Agent_Room_Web_Bridge_Extension.zip"'},
+    )
 
 
 @app.get("/api/health")

@@ -40,6 +40,17 @@ if %errorlevel%==0 (
     )
 )
 
+REM 2.5 Auto-start Web Tool Bridge on 8766 if present
+if exist "%~dp0web_tool_bridge.py" (
+    powershell -NoProfile -Command "try { $r = Invoke-WebRequest -UseBasicParsing -TimeoutSec 1 http://127.0.0.1:8766/api/bridge/status; if ($r.StatusCode -eq 200) { exit 0 } else { exit 1 } } catch { exit 1 }" >nul 2>&1
+    if errorlevel 1 (
+        echo [2.5/4] Starting web_tool_bridge.py on port 8766...
+        start "Agent_Room Web Tool Bridge (port 8766)" /min "%PY%" "%~dp0web_tool_bridge.py"
+    ) else (
+        echo [2.5/4] Web Tool Bridge is already running on http://127.0.0.1:8766
+    )
+)
+
 REM 3. Resolve real Desktop folder (supports OneDrive redirected Desktop) and copy HTML
 set "DESKTOP_DIR="
 for /f "delims=" %%i in ('powershell -NoProfile -Command "[Environment]::GetFolderPath('Desktop')"') do set "DESKTOP_DIR=%%i"
