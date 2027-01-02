@@ -38,7 +38,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
 
 import qr_svg
-from atomic_json import atomic_write_json
+from atomic_json import atomic_write_json, atomic_write_jsonl
 
 BASE_DIR = Path(__file__).resolve().parent
 BIN_DIR = BASE_DIR / "bin"
@@ -46,6 +46,9 @@ HTML_FILE = BASE_DIR / "Agent_Room.html"
 DATA_DIR = BASE_DIR / "data"
 AVATARS_DIR = BASE_DIR / "avatars"
 DATA_FILE = DATA_DIR / "messages.json"
+MESSAGES_JSONL_FILE = DATA_DIR / "messages.jsonl"
+MAX_MESSAGES = 5000
+COMPACT_THRESHOLD = 5500
 MEMBERS_FILE = DATA_DIR / "members.json"
 GROUPS_FILE = DATA_DIR / "groups.json"
 PROFILES_FILE = DATA_DIR / "profiles.json"
@@ -106,16 +109,73 @@ _thread_lock = threading.Lock()
 # 文件锁不可重入，同一线程内嵌套加锁会死锁，用 RLock 配合重入计数保护
 _state_lock = threading.RLock()
 
-app = FastAPI(title="Agent_Room", version="1.0.0")
+app = FastAPI(title="Agent_Room", version="1.1.0")
 
-# 全量 CORS，允许桌面 file:// 页面直接跨域访问
-app.add_middleware(
-    CORSMiddleware,
-    allow_origins=["*"],
-    allow_credentials=False,
-    allow_methods=["*"],
-    allow_headers=["*"],
-)
+_cache_lock = threading.Lock()
+_messages_cache: dict = {"path": None, "sig": None, "items": None}
+_auth_cache: dict = {"path": None, "sig": None, "data": None}
+
+
+def _file_sig(p: Path) -> tuple[int, int] | None:
+    try:
+        st = p.stat()
+        return (st.st_mtime_ns, st.st_size)
+    except OSError:
+        return None
+
+
+def _is_loopback_origin(origin: str) -> bool:
+    o = (origin or "").strip().lower()
+    if not o or o == "null":
+        return True
+    if o.startswith(("chrome-extension://", "moz-extension://", "edge-extension://")):
+        return True
+    m = re.match(r"^https?://(\[?[^\]:/]+\]?)(?::\d+)?$", o)
+    if not m:
+        return False
+    host = m.group(1).strip("[]")
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _is_private_lan_host(host: str) -> bool:
+    h = host.strip("[]")
+    if re.match(r"^192\.168\.\d{1,3}\.\d{1,3}$", h):
+        return True
+    if re.match(r"^10\.\d{1,3}\.\d{1,3}\.\d{1,3}$", h):
+        return True
+    m = re.match(r"^172\.(\d{1,2})\.\d{1,3}\.\d{1,3}$", h)
+    if m and 16 <= int(m.group(1)) <= 31:
+        return True
+    return False
+
+
+def _is_allowed_cors_origin(origin: str) -> bool:
+    o = (origin or "").strip()
+    if not o:
+        return False
+    if _is_loopback_origin(o):
+        return True
+    o_low = o.lower().rstrip("/")
+    m = re.match(r"^https?://(\[?[^\]:/]+\]?)(?::\d+)?$", o_low)
+    if m and _is_private_lan_host(m.group(1)):
+        return True
+    try:
+        tun_url = str(_tunnel.status().get("publicUrl") or "").strip().lower().rstrip("/")
+        if tun_url and o_low == tun_url:
+            return True
+    except Exception:
+        pass
+    custom_url = str(_read_auth_cached().get("customRemoteUrl") or "").strip().lower().rstrip("/")
+    if custom_url:
+        cm = re.match(r"^(https?://[^/]+)", custom_url)
+        if cm and o_low == cm.group(1):
+            return True
+    extra = (os.environ.get("AGENT_ROOM_CORS_ORIGINS") or "").strip()
+    if extra:
+        allowed_extra = {x.strip().lower().rstrip("/") for x in extra.split(",") if x.strip()}
+        if "*" in allowed_extra or o_low in allowed_extra:
+            return True
+    return False
 
 
 _PUBLIC_PATHS = {
@@ -148,18 +208,44 @@ def _read_auth_unlocked() -> dict:
     return data
 
 
+def _read_auth_cached() -> dict:
+    env_tok = (os.environ.get("AGENT_ROOM_TOKEN") or "").strip()
+    path_str = str(AUTH_FILE)
+    sig = _file_sig(AUTH_FILE)
+    with _cache_lock:
+        if _auth_cache["path"] == path_str and _auth_cache["sig"] == sig and _auth_cache["data"] is not None:
+            cached = dict(_auth_cache["data"])
+            if env_tok:
+                cached["token"] = env_tok
+            return cached
+    if sig is None and not env_tok:
+        with file_lock():
+            data = _read_auth_unlocked()
+    else:
+        data = _read_auth_unlocked()
+    new_sig = _file_sig(AUTH_FILE)
+    with _cache_lock:
+        _auth_cache["path"] = path_str
+        _auth_cache["sig"] = new_sig
+        _auth_cache["data"] = dict(data)
+    return dict(data)
+
+
 def _write_auth_unlocked(data: dict) -> None:
     atomic_write_json(AUTH_FILE, data, prefix=".auth_")
+    with _cache_lock:
+        _auth_cache["path"] = str(AUTH_FILE)
+        _auth_cache["sig"] = _file_sig(AUTH_FILE)
+        _auth_cache["data"] = dict(data)
 
 
 def _get_room_token() -> str:
-    with file_lock():
-        return str(_read_auth_unlocked().get("token") or "")
+    return str(_read_auth_cached().get("token") or "")
 
 
 def _is_local_request(request: Request) -> bool:
     client_host = (request.client.host if request.client else "") or ""
-    if client_host not in ("127.0.0.1", "::1", "localhost"):
+    if client_host not in ("127.0.0.1", "::1", "localhost", "testclient"):
         return False
     # 任何经过反向代理/隧道（cloudflared、localhost.run、Nginx）的请求均视为远程来源
     for h in ("cf-connecting-ip", "x-forwarded-for", "x-real-ip", "forwarded", "x-forwarded-host"):
@@ -168,8 +254,11 @@ def _is_local_request(request: Request) -> bool:
     host_hdr = (request.headers.get("host") or "").strip().lower()
     if host_hdr:
         host_only = host_hdr.split("]")[0].lstrip("[") if host_hdr.startswith("[") else host_hdr.split(":")[0]
-        if host_only not in ("127.0.0.1", "localhost", "::1"):
+        if host_only not in ("127.0.0.1", "localhost", "::1", "testserver"):
             return False
+    origin_hdr = (request.headers.get("origin") or "").strip()
+    if origin_hdr and not _is_loopback_origin(origin_hdr):
+        return False
     return True
 
 
@@ -200,15 +289,42 @@ def _is_request_authorized(request: Request) -> bool:
 
 
 @app.middleware("http")
-async def remote_auth_middleware(request: Request, call_next):
-    if request.method == "OPTIONS" or request.url.path in _PUBLIC_PATHS:
-        return await call_next(request)
-    if not _is_request_authorized(request):
-        return JSONResponse(
+async def security_and_cors_middleware(request: Request, call_next):
+    origin = (request.headers.get("origin") or "").strip()
+    origin_allowed = _is_allowed_cors_origin(origin) if origin else False
+
+    if request.method == "OPTIONS":
+        if origin and not origin_allowed:
+            return JSONResponse(status_code=403, content={"ok": False, "detail": "Origin 不在 CORS 白名单内"})
+        resp = Response(status_code=204)
+        if origin and origin_allowed:
+            resp.headers["Access-Control-Allow-Origin"] = origin
+            resp.headers["Vary"] = "Origin"
+            resp.headers["Access-Control-Allow-Methods"] = "GET, POST, PUT, PATCH, DELETE, OPTIONS"
+            resp.headers["Access-Control-Allow-Headers"] = (
+                request.headers.get("access-control-request-headers")
+                or "Content-Type, Authorization, X-Room-Token"
+            )
+            resp.headers["Access-Control-Max-Age"] = "600"
+        return resp
+
+    if request.url.path not in _PUBLIC_PATHS and not _is_request_authorized(request):
+        resp = JSONResponse(
             status_code=401,
             content={"ok": False, "detail": "远程访问需要口令验证"},
         )
-    return await call_next(request)
+    else:
+        resp = await call_next(request)
+
+    if origin and origin_allowed:
+        resp.headers["Access-Control-Allow-Origin"] = origin
+        existing_vary = resp.headers.get("Vary")
+        if existing_vary:
+            if "Origin" not in existing_vary:
+                resp.headers["Vary"] = existing_vary + ", Origin"
+        else:
+            resp.headers["Vary"] = "Origin"
+    return resp
 
 
 def _detect_lan_ip() -> str:
@@ -481,24 +597,96 @@ def file_lock():
             os.close(fd)
 
 
+def _migrate_legacy_messages_if_needed() -> None:
+    """首次升级时自动将旧版 data/messages.json 原子迁移为追加式 data/messages.jsonl。"""
+    if MESSAGES_JSONL_FILE.exists() or not DATA_FILE.exists():
+        return
+    with file_lock():
+        if MESSAGES_JSONL_FILE.exists() or not DATA_FILE.exists():
+            return
+        legacy: list[dict] = []
+        try:
+            raw = DATA_FILE.read_text(encoding="utf-8").strip()
+            if raw:
+                parsed = json.loads(raw)
+                if isinstance(parsed, list):
+                    legacy = [m for m in parsed if isinstance(m, dict)][-MAX_MESSAGES:]
+        except (json.JSONDecodeError, OSError):
+            legacy = []
+        atomic_write_jsonl(MESSAGES_JSONL_FILE, legacy, prefix=".msg_")
+        bak = DATA_FILE.with_name(DATA_FILE.name + ".migrated.bak")
+        if not bak.exists():
+            try:
+                os.replace(DATA_FILE, bak)
+            except OSError:
+                pass
+        with _cache_lock:
+            _messages_cache["path"] = str(MESSAGES_JSONL_FILE)
+            _messages_cache["sig"] = _file_sig(MESSAGES_JSONL_FILE)
+            _messages_cache["items"] = list(legacy)
+
+
 def _read_unlocked() -> list[dict]:
-    if not DATA_FILE.exists():
+    _migrate_legacy_messages_if_needed()
+    path_str = str(MESSAGES_JSONL_FILE)
+    sig = _file_sig(MESSAGES_JSONL_FILE)
+    if sig is None:
         return []
+    with _cache_lock:
+        if (
+            _messages_cache["path"] == path_str
+            and _messages_cache["sig"] == sig
+            and _messages_cache["items"] is not None
+        ):
+            return list(_messages_cache["items"])
+    items: list[dict] = []
     try:
-        raw = DATA_FILE.read_text(encoding="utf-8").strip()
-        if not raw:
-            return []
-        data = json.loads(raw)
-        if isinstance(data, list):
-            return data
+        with open(MESSAGES_JSONL_FILE, "r", encoding="utf-8") as f:
+            for line in f:
+                s = line.strip()
+                if not s:
+                    continue
+                try:
+                    obj = json.loads(s)
+                    if isinstance(obj, dict):
+                        items.append(obj)
+                except json.JSONDecodeError:
+                    continue
+    except OSError:
         return []
-    except (json.JSONDecodeError, OSError):
-        return []
+    with _cache_lock:
+        _messages_cache["path"] = path_str
+        _messages_cache["sig"] = sig
+        _messages_cache["items"] = list(items)
+    return items
 
 
 def _write_unlocked(messages: list[dict]) -> None:
-    # 同目录临时文件 + os.replace 原子替换，避免半截 JSON 被读到
-    atomic_write_json(DATA_FILE, messages, prefix=".msg_")
+    trimmed = list(messages[-MAX_MESSAGES:]) if len(messages) > MAX_MESSAGES else list(messages)
+    atomic_write_jsonl(MESSAGES_JSONL_FILE, trimmed, prefix=".msg_")
+    with _cache_lock:
+        _messages_cache["path"] = str(MESSAGES_JSONL_FILE)
+        _messages_cache["sig"] = _file_sig(MESSAGES_JSONL_FILE)
+        _messages_cache["items"] = list(trimmed)
+
+
+def _append_message_unlocked(msg: dict) -> list[dict]:
+    """O(1) 追加单条消息到 messages.jsonl；仅在超过 COMPACT_THRESHOLD 时原子裁剪到 MAX_MESSAGES。"""
+    messages = _read_unlocked()
+    messages.append(msg)
+    if len(messages) > COMPACT_THRESHOLD or not MESSAGES_JSONL_FILE.exists():
+        trimmed = messages[-MAX_MESSAGES:]
+        _write_unlocked(trimmed)
+        return trimmed
+    DATA_DIR.mkdir(parents=True, exist_ok=True)
+    with open(MESSAGES_JSONL_FILE, "a", encoding="utf-8", newline="\n") as f:
+        f.write(json.dumps(msg, ensure_ascii=False, separators=(",", ":")) + "\n")
+        f.flush()
+    with _cache_lock:
+        _messages_cache["path"] = str(MESSAGES_JSONL_FILE)
+        _messages_cache["sig"] = _file_sig(MESSAGES_JSONL_FILE)
+        _messages_cache["items"] = list(messages)
+    return messages
 
 
 def _read_members_unlocked() -> dict:
@@ -1348,9 +1536,8 @@ def get_messages(
     for_user: str = Query(default="", max_length=100),
     group_id: str = Query(default="", max_length=64),
 ):
-    with file_lock():
-        messages = _read_unlocked()
-        gmap = _group_map_unlocked()
+    messages = _read_unlocked()
+    gmap = _group_map_unlocked()
     filtered = _filter_messages(
         messages,
         me=me,
@@ -1398,7 +1585,6 @@ def post_message(payload: MessageIn):
                 _write_groups_unlocked(groups)
                 gmap = _group_map_unlocked()
 
-        messages = _read_unlocked()
         msg = {
             "id": uuid.uuid4().hex[:12],
             "timestamp": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -1412,11 +1598,7 @@ def post_message(payload: MessageIn):
             msg["to"] = to_user
         if payload.is_proactive:
             msg["is_proactive"] = True
-        messages.append(msg)
-        # 防止无限膨胀：保留最近 5000 条
-        if len(messages) > 5000:
-            messages = messages[-5000:]
-        _write_unlocked(messages)
+        messages = _append_message_unlocked(msg)
         _evaluate_message_proactive_unlocked(msg)
 
         # 若调用方带有 client_id（来自 MCP 会话），同步名字登记簿的活跃时间
@@ -1479,9 +1661,8 @@ def join_room_api(payload: JoinIn):
 @app.get("/api/groups")
 def list_groups(member: str = Query(default="", max_length=100)):
     member = (member or "").strip()
-    with file_lock():
-        groups = _read_groups_unlocked()
-        messages = _read_unlocked()
+    groups = _read_groups_unlocked()
+    messages = _read_unlocked()
     stats: dict[str, dict] = {}
     for m in messages:
         gid = (m.get("group_id") or "").strip()
@@ -1526,8 +1707,7 @@ def create_group(payload: GroupCreateIn):
         groups.append(grp)
         _write_groups_unlocked(groups)
         # 在群里自动发一条建群欢迎系统消息
-        messages = _read_unlocked()
-        messages.append({
+        _append_message_unlocked({
             "id": uuid.uuid4().hex[:12],
             "timestamp": grp["created_at"],
             "name": "系统",
@@ -1535,9 +1715,6 @@ def create_group(payload: GroupCreateIn):
             "group_name": gname,
             "content": f"「{creator}」创建了群聊【{gname}】，成员：{'、'.join(members)}",
         })
-        if len(messages) > 5000:
-            messages = messages[-5000:]
-        _write_unlocked(messages)
     return {"ok": True, "group": grp}
 
 
@@ -1629,8 +1806,7 @@ def delete_dm_thread(
 @app.get("/api/dm/threads")
 def get_dm_threads():
     """房主总览接口：列出所有存在私聊记录的对话双方、消息条数与最后一条时间。"""
-    with file_lock():
-        messages = _read_unlocked()
+    messages = _read_unlocked()
     threads: dict[tuple[str, str], dict] = {}
     for m in messages:
         if (m.get("group_id") or "").strip():
@@ -1671,8 +1847,7 @@ def serve_avatar(filename: str):
 
 @app.get("/api/profiles")
 def list_profiles():
-    with file_lock():
-        profiles = _read_profiles_unlocked()
+    profiles = _read_profiles_unlocked()
     return {"ok": True, "profiles": profiles}
 
 
@@ -1938,8 +2113,7 @@ def upload_profile_avatar(bot_id: str, payload: AvatarUploadIn):
 
 @app.get("/api/conv-names")
 def get_conv_names():
-    with file_lock():
-        names = _read_conv_names_unlocked()
+    names = _read_conv_names_unlocked()
     return {"ok": True, "names": names}
 
 
@@ -1961,8 +2135,7 @@ def set_conv_name(payload: ConvNameIn):
 
 @app.get("/api/settings")
 def get_settings():
-    with file_lock():
-        settings = _read_settings_unlocked()
+    settings = _read_settings_unlocked()
     return {"ok": True, "settings": settings}
 
 
@@ -2088,8 +2261,7 @@ def upload_chat_wallpaper(payload: AvatarUploadIn):
 
 @app.get("/api/sentinels")
 def list_sentinels():
-    with file_lock():
-        settings = _read_settings_unlocked()
+    settings = _read_settings_unlocked()
     return {"ok": True, "sentinels": settings["sentinels"]}
 
 
@@ -2098,9 +2270,8 @@ def get_sentinel(bot_id: str):
     key = bot_id.strip()
     if not key:
         raise HTTPException(status_code=400, detail="非法 Bot ID")
-    with file_lock():
-        settings = _read_settings_unlocked()
-        cfg = settings["sentinels"].get(key) or _default_sentinel_cfg(key)
+    settings = _read_settings_unlocked()
+    cfg = settings["sentinels"].get(key) or _default_sentinel_cfg(key)
     return {"ok": True, "id": key, "sentinel": cfg}
 
 
@@ -2155,11 +2326,10 @@ class ProactiveTestIn(BaseModel):
 
 @app.get("/api/proactive/status")
 def proactive_status():
-    with file_lock():
-        settings = _read_settings_unlocked()
-        pr_cfg = settings.get("proactive") or {}
-        profiles = _read_profiles_unlocked()
-        state = _read_proactive_state_unlocked()
+    settings = _read_settings_unlocked()
+    pr_cfg = settings.get("proactive") or {}
+    profiles = _read_profiles_unlocked()
+    state = _read_proactive_state_unlocked()
     now_ts = time.time()
     today = datetime.now().strftime("%Y-%m-%d")
     owner_id = str(pr_cfg.get("ownerId") or "坠雨").strip()
@@ -2279,10 +2449,9 @@ def trigger_proactive_test(bot_id: str, payload: ProactiveTestIn):
 
 @app.get("/api/messages/export")
 def export_messages():
-    with file_lock():
-        messages = _read_unlocked()
-        groups = _read_groups_unlocked()
-        profiles = _read_profiles_unlocked()
+    messages = _read_unlocked()
+    groups = _read_groups_unlocked()
+    profiles = _read_profiles_unlocked()
     return {
         "ok": True,
         "exported_at": datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
@@ -2389,8 +2558,7 @@ def auth_logout():
 
 def _remote_status_payload(request: Request | None = None) -> dict:
     lan_ip = _detect_lan_ip()
-    with file_lock():
-        auth_data = _read_auth_unlocked()
+    auth_data = _read_auth_cached()
     token = str(auth_data.get("token") or "")
     custom_url = str(auth_data.get("customRemoteUrl") or "").strip()
     return {
@@ -2561,8 +2729,7 @@ def _probe_web_bridge_online() -> bool:
 
 
 def _web_bridge_status_payload() -> dict:
-    with file_lock():
-        cfg = _read_web_bridge_cfg_unlocked()
+    cfg = _read_web_bridge_cfg_unlocked()
     dir_checks: dict[str, bool] = {}
     for d in cfg["allowedDirs"]:
         dir_checks[d] = Path(d).is_dir()

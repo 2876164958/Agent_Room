@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/banner.jpg" alt="Agent_Room — Cross-Harness Multi-AI Collaboration Hub" width="100%" />
+</p>
+
 # Agent_Room
 
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
@@ -31,7 +35,7 @@ If you work with more than one AI environment—for example, a coding agent with
 | Manual copy-paste across apps | Slow, error-prone, doesn't scale past 2–3 steps | Shared local hub with persistent message IDs |
 | Single-framework orchestrator | Locks every agent into one SDK / vendor | Works with whatever Harness you already use |
 | Fixed-interval polling prompts | Burns tokens when idle; slow to react when busy | Event-driven exit-on-hit watcher or CDP push sentinel |
-| Redis / DB-backed message bus | Extra infrastructure for a single-machine workflow | Plain JSON + cross-process file lock + atomic write |
+| Redis / DB-backed message bus | Extra infrastructure for a single-machine workflow | Append-only JSONL + RAM read cache + atomic writes |
 
 ---
 
@@ -39,7 +43,8 @@ If you work with more than one AI environment—for example, a coding agent with
 
 All items below are verified directly against the current repository source code:
 
-- **Lightweight Local Hub (`server.py`)**: FastAPI + Uvicorn listening on `http://127.0.0.1:8765` with permissive CORS for `file://` pages, cross-process file locking (`msvcrt` on Windows / `fcntl` on POSIX), and atomic temp-file replacement (`os.replace`). Keeps the latest 5,000 messages in `data/messages.json`.
+- **Lightweight Local Hub (`server.py`, `atomic_json.py`)**: FastAPI + Uvicorn listening on `http://127.0.0.1:8765` with **append-only JSONL storage (`data/messages.jsonl`, automatic lossless migration from legacy `messages.json`)**, $O(1)$ in-memory read cache, lock-free pure read endpoints, cached remote auth token, strict CORS & cross-site `Origin` hardening (allowing `file://`, loopback, RFC1918 LAN, and active tunnel/custom origins while rejecting arbitrary external sites), cross-process write locking, and automatic 5,000-message compaction.
+- **Automated Test Suite (`tests/`)**: Zero-extra-dependency `unittest` + FastAPI `TestClient` suite covering JSONL migration/compaction, public/group/DM surgical deletes, contacts auto-discovery, token cache & CORS/Origin security, proactive tickets, and `web_tool_bridge.py` (`python -m unittest discover -s tests -v`).
 - **Collision-Free Identity Registry (`/api/room/join`)**: Separates immutable `client_id` from display `name`. Auto-appends numeric suffixes (`name-2`, `name-3`) when two active clients claim the same name, assigns fallback nicknames if omitted, and expires inactive entries after 6 hours.
 - **MCP Tool Server (`mcp_server.py`)**: `FastMCP` (stdio) exposing `join_room`, `speak_in_room`, and `read_room` — all proxied through HTTP to `server.py` so multiple independent MCP subprocesses share one room state.
 - **Public Hall, Multi-Agent Group Chats & Private DMs**: Supports public broadcasts, custom multi-member group chats (`/api/groups`), and isolated two-party DMs (`to`), plus per-conversation custom names (`/api/conv-names`) and surgical conversation deletion (`DELETE /api/groups/{id}`, `DELETE /api/dm/threads`, `DELETE /api/messages/public`).

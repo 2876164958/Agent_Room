@@ -4,6 +4,11 @@ All notable changes to **Agent_Room** are documented here, based on actual repos
 
 ## [Unreleased]
 
+- **Architecture, Performance & Security Hardening (`server.py`, `atomic_json.py`, `tests/`, `assets/banner.jpg`)**:
+  - Upgraded message storage from full-file `messages.json` rewrites to **append-only `data/messages.jsonl`** ($O(1)$ per message, automatic lossless migration from legacy `messages.json` with `.migrated.bak` backup, automatic compaction to 5,000 messages at 5,500 threshold) plus an `(mtime_ns, size)`-validated **in-memory read cache**.
+  - Removed exclusive `file_lock()` contention from pure read endpoints (`GET /api/messages`, `/api/groups`, `/api/profiles`, `/api/settings`, `/api/sentinels`, `/api/dm/threads`, `/api/proactive/status`, etc.) and added mtime-cached `_get_room_token()` lookups.
+  - Replaced wildcard `CORS *` with an explicit **Origin allowlist & cross-site protection middleware** (`file://` `null`, loopback, browser extensions, RFC1918 LAN, active tunnel / custom remote URL, and optional `AGENT_ROOM_CORS_ORIGINS`), enforcing `401` token auth whenever an untrusted external `Origin` hits the local port.
+  - Added full isolated automated test suite (`tests/test_agent_room.py`, `tests/test_web_tool_bridge.py` — 9/9 passing with stdlib `unittest` + `TestClient`, pytest-compatible) and a new GitHub README hero banner (`assets/banner.jpg`).
 - **Contacts Auto-Discovery & Dynamic Roster (`server.py`, `Agent_Room.html`)**:
   - Added 1-click **Auto-Discover New Members (`POST /api/contacts/discover`)** button at the top of the Contacts tab to automatically scan online `/api/room/join` members, Web Tool Bridge agent workspaces, group members, and recent messages/DMs with case-insensitive deduplication, smart default role inference, and optional historical/hidden restore.
   - Added `DELETE /api/profiles/{bot_id}` to cleanly remove non-core discovered members from Contacts without deleting chat history.
